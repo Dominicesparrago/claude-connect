@@ -44,6 +44,7 @@ export interface GenerateTokenOptions {
   name?: string;
   scopes?: Scope[];
   expiresInDays?: number | null;
+  expiresAt?: string | null;
 }
 
 export function hashToken(token: string): string {
@@ -253,11 +254,37 @@ export class TokenStore {
     }
   }
 
+  listForWorkspace(): TokenSummary[] {
+    return readTokenFile(this.tokenFile).tokens
+      .filter(record => record.audience === this.audience)
+      .map(record => this.toSummary(record));
+  }
+
+  private absoluteExpiry(value: string | null) {
+    if (value === null) return undefined;
+    const time = Date.parse(value);
+    if (!(time > Date.now())) throw new AppError('INVALID_ARGUMENT', 'Choose a future expiration');
+    return new Date(time).toISOString();
+  }
+
+  setExpiration(id: string, expiresAt: string | null): TokenSummary {
+    return this.exclusive(() => {
+      const data = readTokenFile(this.tokenFile);
+      const record = data.tokens.find(t => t.id === id && t.audience === this.audience);
+      if (!record || !this.toSummary(record).active) {
+        throw new AppError('INVALID_ARGUMENT', 'Only an active key can change expiration');
+      }
+      record.expiresAt = this.absoluteExpiry(expiresAt);
+      writeTokenFile(this.tokenFile, data);
+      return this.toSummary(record);
+    });
+  }
+
   generate(options: GenerateTokenOptions = {}) {
     return this.exclusive(() => this.generateLocked(options));
   }
 
-  rotate(options: { id?: string; name?: string; expiresInDays?: number | null; scopes?: Scope[] } = {}) {
+  rotate(options: { id?: string; name?: string; expiresInDays?: number | null; expiresAt?: string | null; scopes?: Scope[] } = {}) {
     return this.exclusive(() => this.rotateLocked(options));
   }
 
@@ -281,6 +308,7 @@ export class TokenStore {
         ? {}
         : { expiresAt: new Date(now.getTime() + expiresInDays * 86400_000).toISOString() })
     };
+    if (options.expiresAt !== undefined) record.expiresAt = this.absoluteExpiry(options.expiresAt);
     const token = generateTokenValue();
     record.hash = hashToken(token);
     data.tokens.push(record);
@@ -288,7 +316,7 @@ export class TokenStore {
     return { token, record: this.toSummary(record) };
   }
 
-  private rotateLocked(options: { id?: string; name?: string; expiresInDays?: number | null; scopes?: Scope[] }): {
+  private rotateLocked(options: { id?: string; name?: string; expiresInDays?: number | null; expiresAt?: string | null; scopes?: Scope[] }): {
     token: string;
     record: TokenSummary;
     revokedId: string;
@@ -324,6 +352,7 @@ export class TokenStore {
         ? {}
         : { expiresAt: new Date(Date.now() + expiresInDays * 86400_000).toISOString() })
     };
+    if (options.expiresAt !== undefined) newRecord.expiresAt = this.absoluteExpiry(options.expiresAt);
     target.revokedAt = new Date().toISOString();
     data.tokens.push(newRecord);
     writeTokenFile(this.config.tokenFile, data);

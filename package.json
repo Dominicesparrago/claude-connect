@@ -19,7 +19,11 @@
     "token:revoke": "node scripts/token-revoke.ts",
     "token:list": "node scripts/token-list.ts",
     "recover": "node scripts/recover.ts",
-    "measure": "node tests/measure.ts"
+    "measure": "node tests/measure.ts",
+    "dashboard": "node scripts/dashboard.ts",
+    "dashboard:login": "node scripts/dashboard.ts login",
+    "dashboard:background": "node scripts/dashboard.ts background",
+    "dashboard:stop": "node scripts/dashboard.ts stop"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.6.0",

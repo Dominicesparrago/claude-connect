@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Config } from '../config.ts';
 import type { WorkspaceGuard } from '../security/paths.ts';
-import { classifyPath } from '../security/sensitive.ts';
+import { createUnifiedDiff } from '../utilities/diff.ts';
+import { classifyPath, redactSensitiveText } from '../security/sensitive.ts';
 import { AppError } from '../utilities/errors.ts';
-import { getFileHash, writeExistingFileAtomic, writeNewFileAtomic } from '../filesystem/fsops.ts';
+import { getFileHash, readFileFull, writeExistingFileAtomic, writeNewFileAtomic } from '../filesystem/fsops.ts';
 import type { Logger } from '../logging/logger.ts';
 
 export type RecoveryStatus =
@@ -200,7 +201,7 @@ export class BackupManager {
     return total;
   }
 
-  private async totalBytes(): Promise<number> {
+  async totalBytes(): Promise<number> {
     return this.directoryBytes(this.operationsDir);
   }
 
@@ -318,6 +319,30 @@ export class BackupManager {
     record.status = 'rolled_back';
     record.completedAt = new Date().toISOString();
     await this.writeRecord(record);
+  }
+
+  async preview(operationId: string): Promise<string> {
+    const record = await this.readRecord(operationId);
+    let output = '';
+    for (const file of record.files) {
+      const rel = this.guard.normalizeRelative(file.path, { allowRoot: false });
+      if (classifyPath(rel).kind !== 'allowed') throw new AppError('RESTRICTED_PATH', 'Preview unavailable for restricted paths');
+      const current = await readFileFull(this.guard, rel, 1024 * 1024);
+      if (current.sha256 !== file.afterHash) throw new AppError('RECOVERY_CONFLICT', 'File changed since the operation');
+      let original = '';
+      if (file.existed) {
+        if (!file.snapshotFile || !/^snap-\d+\.bin$/.test(file.snapshotFile)) throw new AppError('NOT_FOUND_RECOVERY', 'Invalid snapshot');
+        const bytes = await fs.promises.readFile(path.join(this.opDir(operationId), file.snapshotFile));
+        if (sha256(bytes) !== file.beforeHash) throw new AppError('RECOVERY_CONFLICT', 'Snapshot hash mismatch');
+        original = bytes.toString('utf8');
+      }
+      if ([original,current.content].some(x=>x.split('\n',10001).length>10000)) throw new AppError('FILE_TOO_LARGE','Preview too large');
+      const diff = createUnifiedDiff(rel, redactSensitiveText(current.content).text, redactSensitiveText(original).text,
+        { maxBytes: 32768 });
+      output += (file.existed ? '' : 'Remove '+rel+'\n') + diff.diff + '\n';
+      if (output.length > 32768 || diff.truncated) return output.slice(0,32768)+'\n[Preview truncated]';
+    }
+    return output;
   }
 
   async restore(operationId: string, options: { confirm: boolean; force?: boolean; allowRestricted?: boolean }): Promise<RestoreOutcome> {

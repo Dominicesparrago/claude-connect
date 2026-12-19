@@ -441,6 +441,7 @@ export async function startHttpServer(env: ToolEnv, options?: { port?: number; h
         sendJson(res, 401, { error: 'unauthorized' }, { ...base, 'WWW-Authenticate': 'Bearer realm="claude-connect"' });
         return;
       }
+      env.onAuthenticated?.();
       const protoHeader = typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'] : '';
       const scheme = protoHeader.split(',')[0]?.trim().toLowerCase() === 'https' ? 'https' : 'http';
       const hostValue = req.headers.host ?? `${env.config.host}:${env.config.port}`;

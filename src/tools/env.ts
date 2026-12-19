@@ -7,6 +7,7 @@ import type { PathLockManager } from '../filesystem/pathlock.ts';
 import type { Logger } from '../logging/logger.ts';
 
 export interface ToolEnv {
+  onAuthenticated?: () => void;
   config: Config;
   guard: WorkspaceGuard;
   backups: BackupManager;
