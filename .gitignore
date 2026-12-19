@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+coverage/
+*.tsbuildinfo
+
+tokens.json
+backups/
+*.tar.gz
+*.bundle
+*.pem
+*.key
