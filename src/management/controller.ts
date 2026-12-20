@@ -82,6 +82,14 @@ function message(error: unknown) {
   return 'Operation failed. Check workspace access and private storage permissions.';
 }
 
+// Keep the network wait outside the mutation lock so stop and other tabs can proceed.
+class Verification {
+  readonly done: Promise<void>;
+  constructor(done: Promise<void>) {
+    this.done = done;
+  }
+}
+
 export class Controller {
   private readonly mutex = new AsyncMutex();
   private readonly dir: string;
@@ -235,7 +243,7 @@ export class Controller {
   }
 
   async dispatch(action: string, data: unknown): Promise<unknown> {
-    return this.mutex.run(async () => {
+    const result = await this.mutex.run(async () => {
       if (this.closed) throw new ControlError('Dashboard is closing.');
       try {
         return await this.act(action, data);
@@ -243,6 +251,11 @@ export class Controller {
         throw new ControlError(message(error));
       }
     });
+    if (result instanceof Verification) {
+      await result.done;
+      return {};
+    }
+    return result;
   }
 
   private async act(action: string, data: unknown) {
@@ -299,6 +312,10 @@ export class Controller {
     }
     if (!current) throw new ControlError('Add a workspace first.');
     const { cfg, guard, tokens, backups } = this.resolve(current);
+    const startVerification = () => {
+      const keyId = this.remote.state.keyId;
+      this.remote.startVerification(() => eligibleKey(tokens.listForWorkspace(), keyId));
+    };
     if (action === 'connect') {
       if (!revision || !profileId || this.env.CODESPACE_NAME)
         throw new ControlError('Refresh Remote Access on your desktop outside Codespaces.');
@@ -332,6 +349,7 @@ export class Controller {
             profiles: this.config.profiles.map((p) => (p === current ? updated : p)),
           });
         } else this.revision = randomUUID();
+        startVerification();
       } catch (error) {
         const reason = message(error);
         if (local) await this.stop(reason);
@@ -363,7 +381,8 @@ export class Controller {
             throw new ControlError('Explicit confirmation required.');
           await this.remote.activate(this.dir);
           this.revision = randomUUID();
-        } else await this.remote.check();
+          startVerification();
+        } else return new Verification(this.remote.check());
       }
       return {};
     }

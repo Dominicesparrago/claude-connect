@@ -4,7 +4,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { startHttpServer, type RunningServer } from '../transport/http.ts';
 import type { ToolEnv } from '../tools/env.ts';
-import { ControlError, SetupError, DnsError, providers, type Route } from './providers.ts';
+import { ControlError, SetupError, DnsError, TlsPending, providers, type Route } from './providers.ts';
 
 async function initialize(port: number, host: string, proof: string, key?: string) {
   return new Promise<void>((resolve, reject) => {
@@ -59,6 +59,9 @@ async function initialize(port: number, host: string, proof: string, key?: strin
   });
 }
 
+const retryDelay = 30_000;
+const propagationWindow = 600_000;
+
 export class Remote {
   readonly provider: typeof providers;
   private session?: {
@@ -70,6 +73,13 @@ export class Remote {
     stop?: () => Promise<void>;
     dir?: string;
     checked?: number;
+    readyAt?: number;
+    lastCheck?: number;
+    nextCheck?: number;
+    timer?: NodeJS.Timeout;
+    pending?: Promise<void>;
+    eligible?: () => boolean;
+    automatic?: boolean;
   };
   private error?: string;
   private phase = 'off';
@@ -81,8 +91,15 @@ export class Remote {
   get state() {
     const s = this.session;
     const fresh = s?.checked && Date.now() - s.checked < 300000;
+    const deadline = s?.readyAt === undefined ? undefined : s.readyAt + propagationWindow;
+    const timedOut = s?.automatic && deadline !== undefined && Date.now() >= deadline;
     return {
-      phase: fresh ? 'verified' : this.phase,
+      readyAt: s?.readyAt,
+      deadline,
+      lastCheck: s?.lastCheck,
+      nextCheck: timedOut ? undefined : s?.nextCheck,
+      automatic: !!s?.automatic && !timedOut,
+      phase: fresh ? 'verified' : timedOut && !s?.pending ? 'timeout' : this.phase,
       active: !!s?.stop,
       prepared: !!s,
       target: s?.target,
@@ -128,6 +145,7 @@ export class Remote {
           this.error = hint || 'Provider exited. Inspect local storage and provider status.';
         });
       });
+      if (s.target.provider === 'tailscale') s.readyAt = Date.now();
       this.phase = s.target.provider === 'tailscale' ? 'route' : 'unverified';
     } catch (e) {
       await this.close(e instanceof ControlError ? e.message : 'Provider startup failed.');
@@ -148,32 +166,83 @@ export class Remote {
     return this.state;
   }
 
-  async check() {
+  startVerification(eligible: () => boolean) {
+    const s = this.session;
+    if (!s?.stop) return;
+    s.eligible = eligible;
+    s.automatic = s.readyAt !== undefined;
+    void this.check();
+  }
+
+  check(retryDeadline?: number): Promise<void> {
     const s = this.session;
     if (!s?.stop) throw new ControlError('Start the public tunnel first.');
+    if (s.pending) return s.pending;
+    clearTimeout(s.timer);
+    s.nextCheck = undefined;
     s.checked = undefined;
+    if (retryDeadline === undefined) this.error = undefined;
+    this.phase = 'checking';
+    s.pending = this.verify(retryDeadline).finally(() => {
+      s.pending = undefined;
+    });
+    return s.pending;
+  }
+
+  private async verify(retryDeadline?: number) {
+    const s = this.session!;
+    const eligible = () => {
+      try {
+        return s.eligible?.() === true;
+      } catch {
+        return false;
+      }
+    };
     try {
       await this.refreshRoute();
       if (this.session !== s) return;
-      this.phase = 'checking';
+      if (!eligible()) {
+        await this.close('Key unavailable. Check the workspace key and its expiration.');
+        return;
+      }
+      // Route validation can finish after the retry window closes.
+      if (retryDeadline !== undefined && Date.now() >= retryDeadline) {
+        this.phase = 'timeout';
+        return;
+      }
       await this.provider.checkPublic(s.target.host, s.proof);
+      if (this.session !== s) return;
       await this.refreshRoute();
-      if (this.session === s) {
-        this.phase = s.target.provider === 'tailscale' ? 'route' : 'unverified';
-        s.checked = Date.now();
+      if (this.session !== s) return;
+      if (!eligible()) {
+        await this.close('Key unavailable. Check the workspace key and its expiration.');
+        return;
       }
+      this.error = undefined;
+      s.automatic = false;
+      this.phase = s.target.provider === 'tailscale' ? 'route' : 'unverified';
+      s.checked = s.lastCheck = Date.now();
     } catch (e) {
-      if (this.session === s) {
-        this.phase = e instanceof DnsError ? 'dns' : 'failed';
-        this.error = e instanceof ControlError ? e.message : 'Public check failed. Retry or stop the tunnel.';
-      }
-      return;
+      if (this.session !== s) return;
+      s.lastCheck = Date.now();
+      this.error = e instanceof ControlError ? e.message : 'Public check failed. Retry or stop the tunnel.';
+      this.phase = e instanceof DnsError ? 'dns' : e instanceof TlsPending ? 'tls' : 'failed';
+      if (this.phase === 'failed') s.automatic = false;
+      if (!s.automatic) return;
+      const deadline = this.state.deadline!;
+      const next = s.lastCheck + retryDelay;
+      if (next >= deadline) return;
+      s.nextCheck = next;
+      s.timer = setTimeout(() => {
+        if (this.session !== s || s.nextCheck !== next || Date.now() >= deadline) return;
+        void this.check(deadline);
+      }, retryDelay).unref();
     }
-    if (this.session === s) this.error = undefined;
   }
 
   async close(error?: string) {
     const s = this.session;
+    clearTimeout(s?.timer);
     this.session = undefined;
     this.phase = error ? 'setup' : 'off';
     this.error = error;

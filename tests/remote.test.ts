@@ -7,7 +7,7 @@ import type https from 'node:https';
 import { Controller } from '../src/management/controller.ts';
 import {
   diagnose,
-  DnsError,
+  TlsPending,
   launch,
   route,
   ingress,
@@ -123,6 +123,15 @@ test('public readiness pins only public IPs and uses fresh anonymous TLS without
   for (let i = 0; i < 3; i++) await assert.rejects(check(), /HTTPS/);
   await check();
   assert.equal(calls, 4);
+  const connectionError = (code: string) => {
+    const failed = (() => {
+      const req = new EventEmitter();
+      return Object.assign(req, { end: () => req.emit('error', { code }) });
+    }) as unknown as typeof https.request;
+    return probeAddresses(device, 'proof', [['8.8.8.8'], []], failed);
+  };
+  await assert.rejects(connectionError('ECONNRESET'), TlsPending);
+  await assert.rejects(connectionError('ERR_TLS_CERT_ALTNAME_INVALID'), /TLS, provider routing/);
 });
 
 test('explicit activation, isolated listener, selected key, live revocation and lifecycle', async (t) => {
@@ -163,10 +172,12 @@ test('explicit activation, isolated listener, selected key, live revocation and 
   await act('prepare', { target, key });
   await assert.rejects(act('publish'), /confirmation/);
   assert.equal(log.starts, 0);
+  log.dns = true;
   await act('publish', { confirm: true });
   await assert.rejects(act('publish', { confirm: true }));
   assert.equal(log.starts, 1);
   assert.equal((await state()).remote.url, undefined);
+  log.dns = false;
   await act('checkPublic');
   assert.equal((await state()).remote.url, 'https://' + device + '/mcp');
   assert.ok(!JSON.stringify(await state()).includes(key));
@@ -439,6 +450,7 @@ test('one-click restart pins the explicitly selected workspace key across dashbo
   assert.deepEqual((await state()).funnel, saved);
   await assert.rejects(act('connect', { ...start, host: 'wrong.example.ts.net' }));
   await assert.rejects(act('connect', { ...start, confirm: false }));
+  log.dns = true;
   await act('connect', start);
   assert.equal((await state()).remote.authenticated, false);
   assert.equal((await state()).remote.url, undefined);
@@ -450,18 +462,121 @@ test('one-click restart pins the explicitly selected workspace key across dashbo
     });
   assert.equal((await post(other)).status, 401);
   assert.equal((await post(key)).status, 415);
-  const check = mock.checkPublic;
-  mock.checkPublic = async () => {
-    throw new DnsError('DNS pending');
-  };
   await act('checkPublic');
   assert.equal((await state()).remote.phase, 'dns');
   assert.equal((await state()).remote.url, undefined);
-  mock.checkPublic = check;
+  log.dns = false;
   await act('checkPublic');
   assert.equal((await state()).remote.url, 'https://' + device + '/mcp');
   await act('revoke', { id: saved.keyId });
   await assert.rejects(act('connect', start), /Select/);
   assert.equal(log.starts, 2);
   assert.equal(log.stops, 2);
+});
+
+test('Funnel checks share one route clock, stop on success, failure or timeout and ignore stale results', async (t) => {
+  const root = makeTempDir('wait');
+  const dir = makeTempDir('panel');
+  fs.mkdirSync(root + '/src');
+  const { mock, log } = mockProvider();
+  const ctl = new Controller(dir, {}, mock);
+  t.after(async () => {
+    await ctl.close();
+    rmDir(root);
+    rmDir(dir);
+  });
+  const state = async () =>
+    (await ctl.dispatch('state', {})) as {
+      selected: string;
+      revision: string;
+      tokens: { id: string }[];
+      remote: { readyAt?: number; lastCheck?: number; nextCheck?: number; phase: string; url?: string };
+    };
+  const act = async (action: string, data = {}) => {
+    const { selected, revision } = await state();
+    return ctl.dispatch(action, { profileId: selected, revision, ...data });
+  };
+  await act('save', { root, dirs: ['src'], mode: 'read-only', port: await getFreePort(), name: 'Wait' });
+  await act('generate', {
+    name: 'read',
+    scopes: ['read'],
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+  });
+  const keyId = (await state()).tokens[0].id;
+  const start = () => act('connect', { host: device, keyId, confirm: true });
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return (await state()).remote;
+  };
+  log.dns = true;
+  await start();
+  const first = await tick(29999);
+  assert.equal(first.phase, 'dns');
+  assert.equal(first.readyAt, now);
+  assert.equal(first.lastCheck, now);
+  assert.equal(first.nextCheck, now + 30000);
+  assert.equal(first.url, undefined);
+  const check = mock.checkPublic;
+  mock.checkPublic = async () => {
+    throw new TlsPending('TLS pending');
+  };
+  assert.equal((await tick(1)).phase, 'tls');
+  mock.checkPublic = check;
+  log.dns = false;
+  assert.equal((await tick(30000)).phase, 'verified');
+  await tick(60000);
+  assert.equal(log.checks, 2);
+  assert.equal(log.starts, 1);
+  await act('remoteStop');
+  log.fail = true;
+  await start();
+  assert.equal((await tick(60000)).phase, 'failed');
+  assert.equal(log.checks, 3);
+  await act('remoteStop');
+  log.fail = false;
+  log.dns = true;
+  await start();
+  for (let i = 1; i < 20; i++) assert.equal((await tick(30000)).phase, 'dns');
+  const expired = await tick(30000);
+  assert.equal(expired.phase, 'timeout');
+  assert.equal(expired.nextCheck, undefined);
+  assert.equal(expired.url, undefined);
+  await tick(60000);
+  assert.equal(log.checks, 23);
+  log.dns = false;
+  await act('checkPublic');
+  assert.equal((await state()).remote.phase, 'verified');
+  await act('remoteStop');
+
+  log.dns = true;
+  await start();
+  await act('remoteStop');
+  await tick(30000);
+  assert.equal(log.checks, 25);
+  await start();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  mock.checkPublic = async () => {
+    calls++;
+    await gate;
+  };
+  assert.equal((await tick(30000)).phase, 'checking');
+  const { selected, revision } = await state();
+  const tabs = [1, 2].map(() => ctl.dispatch('checkPublic', { profileId: selected, revision }));
+  await act('remoteStop');
+  assert.equal(calls, 1);
+  mock.checkPublic = check;
+  await start();
+  release();
+  await Promise.all(tabs);
+  const replacement = (await state()).remote;
+  assert.equal(replacement.phase, 'dns');
+  assert.equal(replacement.url, undefined);
+  await act('remoteStop');
 });

@@ -135,6 +135,7 @@ export function ingress(target: Extract<Route, { provider: 'cloudflare' }>, url:
 
 export class SetupError extends ControlError {}
 export class DnsError extends ControlError {}
+export class TlsPending extends ControlError {}
 
 const approval =
   'Ask the tailnet admin to enable HTTPS certificates and grant this device the Funnel node attribute in the Tailscale admin console, then retry.';
@@ -297,10 +298,7 @@ export async function probeAddresses(
   request = https.request,
 ) {
   const ip = addresses[0].find((x) => !reserved.check(x)) ?? addresses[1].find((x) => /^[23]/.test(x));
-  if (!ip)
-    throw new DnsError(
-      'No public DNS address yet. Allow time for propagation, then retry Verify HTTPS. If it persists, check public DNS reachability.',
-    );
+  if (!ip) throw new DnsError('No public DNS address yet. Check public DNS reachability if this persists.');
   await new Promise<void>((resolve, reject) => {
     const fail = () =>
       reject(
@@ -330,7 +328,20 @@ export async function probeAddresses(
         else fail();
       },
     );
-    req.on('error', fail);
+    req.on('error', (error: NodeJS.ErrnoException) => {
+      // Only transient transport failures qualify. Certificate and challenge errors fail closed.
+      if (
+        [
+          'ECONNRESET',
+          'ECONNREFUSED',
+          'ETIMEDOUT',
+          'ABORT_ERR',
+          'ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR',
+        ].includes(error.code ?? '')
+      )
+        reject(new TlsPending('Public HTTPS is not responding yet.'));
+      else fail();
+    });
     req.end();
   });
 }

@@ -649,3 +649,20 @@ dialog .buttons {
     font-size: 11px;
   }
 }
+#route-wait dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: 0.8rem;
+  padding: 1rem;
+  background: var(--field);
+  border-radius: 0.75rem;
+}
+#route-wait dt {
+  font-size: 0.875rem;
+  color: var(--dim);
+}
+#route-wait dd {
+  margin: 0.25rem 0 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}

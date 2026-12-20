@@ -3,6 +3,7 @@ import { startAdmin } from '../src/management/http.ts';
 import { Controller } from '../src/management/controller.ts';
 import { getFreePort, httpRequest } from './helpers.ts';
 import fs from 'node:fs';
+import { mock as clock } from 'node:test';
 import assert from 'node:assert/strict';
 const browser = await chromium.launch();
 const temp = fs.mkdtempSync('/tmp/cc-browser-');
@@ -11,7 +12,8 @@ const { mock, log } = mockProvider();
 const ctl = new Controller(temp + '/controller', {}, mock);
 fs.mkdirSync(temp + '/demo/src', { recursive: true });
 const server = await startAdmin({ port: 0, dispatch: (a, d) => ctl.dispatch(a, d) });
-const p = await browser.newPage();
+const context = await browser.newContext();
+const p = await context.newPage();
 const errors = [];
 p.on('pageerror', (e) => errors.push(e.message));
 p.setDefaultTimeout(8000);
@@ -56,9 +58,23 @@ try {
   await assert.rejects(httpRequest(port, { path: '/health' }));
   await assert.rejects(httpRequest(Number(new URL(log.url).port), { path: '/mcp' }));
   log.missing = false;
+  log.dns = true;
   await click('Start with Tailscale');
-  await wait('Copy HTTPS URL');
+  await wait('Public HTTPS · DNS pending');
+  await sizes();
+  assert.equal(await p.getByText('Copy HTTPS URL').count(), 0);
+  await wait('Estimated remaining');
+  await p.waitForFunction(() => document.querySelector('#elapsed').textContent !== '0m 0s');
+  await click('Remote Access');
+  await wait('Public HTTPS · DNS pending');
+  assert.match(await p.innerText('#next-check'), /In [0-9]+s/);
+  await p.reload();
+  await wait('Public HTTPS · DNS pending');
+  assert.notEqual(await p.innerText('#elapsed'), '0m 0s');
   assert.equal(log.checks, 1);
+  log.dns = false;
+  await p.getByText('Copy HTTPS URL').waitFor({ timeout: 40000 });
+  assert.equal(log.checks, 2);
   assert.equal((await httpRequest(port, { path: '/health' })).status, 200);
   await sizes();
   await wait('https://desktop.example.ts.net/mcp');
@@ -67,7 +83,7 @@ try {
   log.lost = true;
   await click('Copy HTTPS URL');
   await wait('Public HTTPS · Setup required');
-  assert.equal(log.checks, 1);
+  assert.equal(log.checks, 2);
   assert.equal(await p.getByText('Copy HTTPS URL').count(), 0);
   log.lost = false;
   await click('Overview');
@@ -203,8 +219,47 @@ try {
   assert.ok(await p.locator('[data-action=connect]').isDisabled());
   const chosen = await picker.locator('option').last().getAttribute('value');
   await picker.selectOption(chosen);
+  log.dns = true;
   await click('Start with Tailscale');
+  await wait('Public HTTPS · DNS pending');
+  clock.timers.enable({ apis: ['Date'], now: Date.now() + 601000 });
+  await p.clock.setFixedTime(Date.now());
+  await p.reload();
+  await wait('Public HTTPS · Verification timed out');
+  await wait('Estimate exceeded');
+  await wait('None scheduled');
+  assert.equal(await p.getByText('Copy HTTPS URL').count(), 0);
+  const second = await p.context().newPage();
+  second.setDefaultTimeout(8000);
+  await second.goto(p.url());
+  await second.getByText('Public HTTPS · Verification timed out').waitFor();
+  const verify = mock.checkPublic;
+  const before = log.checks;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  mock.checkPublic = async (...args) => {
+    await verify(...args);
+    await gate;
+  };
+  log.dns = false;
+  await Promise.all(
+    [p, second].map(async (tab) => {
+      const sent = tab.waitForRequest((req) => req.url().endsWith('/api/checkPublic'));
+      await tab.getByRole('button', { name: 'Retry HTTPS verification' }).click();
+      await sent;
+    }),
+  );
+  // A state request queues behind both dispatches without waiting for the network probe.
+  await second.reload();
+  await second.getByText('Public HTTPS · Checking DNS and HTTPS…').waitFor();
+  release();
   await wait('Copy HTTPS URL');
+  await second.getByText('Copy HTTPS URL').waitFor();
+  assert.equal(log.checks, before + 1);
+  await second.close();
+  mock.checkPublic = verify;
   assert.equal(startRequests.at(-1).keyId, chosen);
   await click('Stop remote access');
   await wait('Remote access stopped');
@@ -222,6 +277,7 @@ try {
   console.log(errors, await p.locator('[role=alert]').allTextContents());
   throw e;
 } finally {
+  clock.timers.reset();
   await browser.close();
   await server.close();
   await ctl.close();

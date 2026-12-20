@@ -1,4 +1,4 @@
-import { route, ControlError, type providers } from '../src/management/providers.ts';
+import { route, DnsError, ControlError, type providers } from '../src/management/providers.ts';
 export const device = 'desktop.example.ts.net';
 export function mockProvider() {
   const log = {
@@ -9,6 +9,7 @@ export function mockProvider() {
     missing: false,
     lost: false,
     fail: false,
+    dns: false,
     unsupported: false,
     exit: () => {},
   };
@@ -47,6 +48,7 @@ export function mockProvider() {
       if (args.length !== 2 || args[0] !== device || !/^[a-f0-9-]{36}$/.test(args[1]))
         throw Error('Unexpected arguments');
       log.checks++;
+      if (log.dns) throw new DnsError('No public DNS address yet.');
       if (log.fail) throw new ControlError('TLS failed');
     },
   };

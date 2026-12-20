@@ -202,21 +202,38 @@ function connectionCard() {
         starting: 'Starting…',
         setup: 'Setup required',
         route: 'Funnel route verified · HTTPS unchecked',
-        checking: 'Checking HTTPS…',
+        checking: 'Checking DNS and HTTPS…',
         unverified: 'HTTPS unchecked',
         dns: 'DNS pending',
+        tls: 'HTTPS pending',
+        timeout: 'Verification timed out',
         failed: 'HTTPS check failed',
       }[r.phase] || 'Off';
   return card(
     'Remote connection',
     'shield',
     `<p>${esc(profile.name)} · ${esc(modeName(profile.mode))} · ${esc(profile.root)} · ${esc(profile.dirs.join(', '))}</p>
-    ${r.error ? '<p class="warn">' + esc(r.error) + '</p>' : ''}
+    ${
+      r.readyAt && (r.automatic || r.phase === 'timeout' || r.phase === 'checking')
+        ? `
+    <div id="route-wait">
+      <p>Funnel route verified. Tailscale estimates up to 10 minutes for public DNS. It can take longer.</p>
+      <dl>
+        <div><dt>Elapsed</dt><dd id="elapsed"></dd></div>
+        <div><dt>Estimated remaining</dt><dd id="estimate"></dd></div>
+        <div><dt>Last check</dt><dd>${r.lastCheck ? new Date(r.lastCheck).toLocaleTimeString() : 'None yet'}</dd></div>
+        <div><dt>Next verification</dt><dd id="next-check"></dd></div>
+      </dl>
+    </div>`
+        : ''
+    }
+    ${r.phase === 'timeout' ? '<p class="warn">Automatic checks stopped after 10 minutes. The tunnel remains active. Check public DNS, TLS and tailscale funnel status, then retry HTTPS verification or stop remote access.</p>' : ''}
+    ${r.error && r.phase !== 'checking' ? '<p class="warn">' + esc(r.error) + '</p>' : ''}
     ${
       r.prepared
         ? `<p>${esc(r.target.provider)} · <code>${esc(r.target.host)}</code></p>
     <p>${r.authenticated ? 'Local authentication passed' : 'Key metadata and local 401 checked'} · ${esc(key?.name)} · ${esc(key?.scopes.join(', '))} · Expires ${date(key?.expiresAt)}</p>
-    <div class="buttons">${r.active ? btn('checkPublic', r.error ? 'Retry HTTPS verification' : 'Verify HTTPS', 'pulse') : btn('publish', 'Start public tunnel', 'play', 'primary')}
+    <div class="buttons">${r.active ? btn('checkPublic', r.error || r.phase === 'timeout' ? 'Retry HTTPS verification' : 'Verify HTTPS', 'pulse', '', '', r.phase === 'checking') : btn('publish', 'Start public tunnel', 'play', 'primary')}
     ${btn('remoteStop', r.active ? 'Stop remote access' : 'Discard setup', 'stop', 'danger')}</div>`
         : `<p>Start activates local MCP if needed and publishes only /mcp over public HTTPS on this Tailscale device until stopped. Anyone with the selected key can use its permissions. The dashboard stays private.</p>
           ${
@@ -233,7 +250,7 @@ function connectionCard() {
     }
     ${ready ? `<div class="endpoint"><code>${esc(r.url)}</code>${btn('copyRemote', 'Copy HTTPS URL', 'copy')}</div><small>TLS and anonymous 401 verified ${date(r.checked)}</small>` : ''}
     ${r.active ? '<p>Use the original bearer key in Claude.ai. Verify the connection with workspace_info.</p>' : ''}`,
-    pill('Public HTTPS · ' + status, ready),
+    '<span role="status">' + pill('Public HTTPS · ' + status, ready) + '</span>',
   );
 }
 
@@ -241,14 +258,22 @@ function keyDetail(k) {
   return esc(k.name) + ' · ' + esc(k.scopes.join(', ')) + ' · Expires ' + date(k.expiresAt);
 }
 
-async function finishConnection() {
-  $('#progress').textContent = 'Funnel route verified. Checking DNS and HTTPS…';
-  try {
-    await refresh();
-    if (state.remote.active) await mutate('checkPublic');
-  } finally {
-    dialog.close();
-  }
+function updateWait() {
+  if (!$('#route-wait')) return;
+  const r = state.remote;
+  const now = Date.now();
+  const duration = (seconds) => Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's';
+  const left = Math.ceil((r.deadline - now) / 1000);
+  $('#elapsed').textContent = duration(Math.max(0, Math.floor((now - r.readyAt) / 1000)));
+  $('#estimate').textContent = left > 0 ? 'Up to ' + duration(left) : 'Estimate exceeded';
+  $('#next-check').textContent =
+    r.phase === 'checking'
+      ? 'In progress'
+      : !r.nextCheck || left <= 0
+        ? 'None scheduled'
+        : r.nextCheck <= now
+          ? 'Due now'
+          : 'In ' + Math.ceil((r.nextCheck - now) / 1000) + 's';
 }
 
 async function wizard() {
@@ -335,6 +360,7 @@ function render() {
 <div id="error" role="alert">${esc(state.error)}</div>
 ${state.operations.some((o) => ['failed', 'interrupted', 'applying', 'prepared', 'restore_failed'].includes(o.status)) ? '<p class="warn">An unfinished operation needs review. Check Recovery before editing.</p>' : ''}
 ${content()}</main></div>`;
+  updateWait();
   if (focus?.action)
     Array.from(root.querySelectorAll('button'))
       .find((b) => b.dataset.action === focus.action && b.dataset.id === focus.id)
@@ -513,7 +539,8 @@ document.addEventListener('click', (e) => {
             revision: state.revision,
           });
           choice = undefined;
-          await finishConnection();
+          dialog.close();
+          await refresh();
         } catch (e) {
           dialog.close();
           await refresh();
@@ -661,7 +688,6 @@ document.addEventListener('submit', (e) => {
         await refresh();
         throw e;
       }
-      if (state.remote.active) await mutate('checkPublic');
       return;
     }
     if (submit === 'save')
@@ -698,9 +724,16 @@ dialog.addEventListener('cancel', (e) => {
 });
 setInterval(() => {
   if (state?.running && $('#uptime')) $('#uptime').textContent = uptime();
+  updateWait();
 }, 1000);
+let lastPoll = 0;
 setInterval(async () => {
+  const r = state?.remote;
+  const due =
+    r?.phase === 'checking' || r?.nextCheck <= Date.now() || (r?.automatic && r.deadline <= Date.now());
+  if (!due && Date.now() - lastPoll < 10000) return;
   if (!state || document.hidden || busy || dialog.open || refreshing) return;
+  lastPoll = Date.now();
   refreshing = true;
   try {
     await refresh(true);
@@ -709,7 +742,7 @@ setInterval(async () => {
   } finally {
     refreshing = false;
   }
-}, 10000);
+}, 1000);
 refresh().catch((e) => {
   if (!$('#login')) locked(e.message);
 });
