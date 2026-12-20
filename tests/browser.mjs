@@ -34,7 +34,36 @@ try {
   const token = await p.inputValue('#secret');
   assert.ok(token.startsWith('wsmcp_'));
   await click('Done');
-  await click('Activate server');
+  await click('Remote Access');
+  await click('Start with Tailscale');
+  await p.fill('dialog [name=key]', 'invalid');
+  await wait('Paste an active expiring read key for this workspace.');
+  assert.ok(await p.getByRole('button', { name: 'Start', exact: true }).isDisabled());
+  assert.equal(log.starts, 0);
+  await p.fill('dialog [name=key]', token);
+  await p
+    .locator('#permissions')
+    .getByText(/read.*Expires/)
+    .waitFor();
+  log.missing = true;
+  await click('Start');
+  await wait('No matching public Funnel route. Check tailscale funnel status --json.');
+  assert.equal(log.checks, 0);
+  assert.equal(await p.getByText('Copy HTTPS URL').count(), 0);
+  await assert.rejects(httpRequest(port, { path: '/health' }));
+  await assert.rejects(httpRequest(Number(new URL(log.url).port), { path: '/mcp' }));
+  log.missing = false;
+  await click('Start');
+  await wait('Copy HTTPS URL');
+  assert.equal(log.checks, 1);
+  assert.equal((await httpRequest(port, { path: '/health' })).status, 200);
+  log.lost = true;
+  await click('Copy HTTPS URL');
+  await wait('Public HTTPS · Setup required');
+  assert.equal(log.checks, 1);
+  assert.equal(await p.getByText('Copy HTTPS URL').count(), 0);
+  log.lost = false;
+  await click('Overview');
   await wait('Server running');
 
   for (const width of [320, 360, 390, 768, 1024, 1440]) {
@@ -59,9 +88,9 @@ try {
   await p.selectOption('[name=provider]', 'tailscale');
   await click('Test locally');
   await wait('Start public tunnel');
-  assert.equal(log.starts, 0);
+  assert.equal(log.starts, 2);
   await click('Start public tunnel');
-  assert.equal(log.starts, 0);
+  assert.equal(log.starts, 2);
   log.fail = true;
   await click('Publish now');
   await wait('TLS failed');
@@ -69,7 +98,7 @@ try {
   log.fail = false;
   await click('Verify HTTPS');
   await wait('Copy HTTPS URL');
-  assert.equal(log.starts, 1);
+  assert.equal(log.starts, 3);
   const remotePort = Number(new URL(log.url).port);
   const host = 'desktop.example.ts.net';
   const remote = (path, headers = {}) =>
@@ -80,7 +109,28 @@ try {
   assert.equal((await remote('/mcp')).status, 401);
   await click('Stop remote access');
   await wait('Remote access stopped');
-  assert.equal(log.stops, 1);
+  assert.equal(log.stops, 2);
+  await click('Overview');
+  await click('Stop server');
+  await wait('Server stopped');
+  await click('Remote Access');
+  const startRequests = [];
+  p.on('request', (req) => {
+    if (req.url().endsWith('/api/connect')) startRequests.push(req.postDataJSON());
+  });
+  await click('Start with Tailscale');
+  await wait('https://' + host + '/mcp');
+  await wait('Copy HTTPS URL');
+  await p.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await click('Copy HTTPS URL');
+  await wait('URL copied');
+  assert.equal(await p.evaluate(() => navigator.clipboard.readText()), 'https://' + host + '/mcp');
+  assert.equal(startRequests.length, 1);
+  assert.ok(!('key' in startRequests[0]));
+  assert.equal(await p.getByText(/Local authentication passed/).count(), 0);
+  await p.getByText(/Key metadata and local 401 checked/).waitFor();
+  await click('Stop remote access');
+  await wait('Remote access stopped');
   await click('Overview');
   await click('Restart');
   await wait('Server restarted');

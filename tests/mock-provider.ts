@@ -1,7 +1,17 @@
 import { route, ControlError, type providers } from '../src/management/providers.ts';
 export const device = 'desktop.example.ts.net';
 export function mockProvider() {
-  const log = { starts: 0, stops: 0, checks: 0, url: '', fail: false, unsupported: false, exit: () => {} };
+  const log = {
+    starts: 0,
+    stops: 0,
+    checks: 0,
+    url: '',
+    missing: false,
+    lost: false,
+    fail: false,
+    unsupported: false,
+    exit: () => {},
+  };
   const mock: typeof providers = {
     diagnose: async () => ({
       tailscale: true,
@@ -23,10 +33,15 @@ export function mockProvider() {
     launch: async (_target, url, _dir, onExit) => {
       log.starts++;
       log.url = url;
+      if (log.missing)
+        throw new ControlError('No matching public Funnel route. Check tailscale funnel status --json.');
       log.exit = onExit;
       return async () => {
         log.stops++;
       };
+    },
+    verifyFunnel: async () => {
+      if (log.lost) throw new ControlError('Lost route');
     },
     checkPublic: async (...args) => {
       if (args.length !== 2 || args[0] !== device || !/^[a-f0-9-]{36}$/.test(args[1]))

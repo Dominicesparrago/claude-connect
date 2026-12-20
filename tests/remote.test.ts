@@ -7,11 +7,13 @@ import type https from 'node:https';
 import { Controller } from '../src/management/controller.ts';
 import {
   diagnose,
+  DnsError,
   launch,
   route,
   ingress,
   probeAddresses,
   validateRoute,
+  verifyFunnel,
 } from '../src/management/providers.ts';
 import { TokenStore } from '../src/authentication/tokens.ts';
 import { getFreePort, httpRequest, makeTempDir, rmDir, makeConfig } from './helpers.ts';
@@ -237,9 +239,20 @@ test('foreground provider commands target only the ephemeral listener and stop t
     { provider: 'cloudflare', host: 'mcp.example', tunnel: randomUUID() },
   ] as const) {
     const exe = dir + '/' + (target.provider === 'tailscale' ? 'tailscale' : 'cloudflared');
-    fs.writeFileSync(exe, '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nexec /bin/sleep 10\n', {
-      mode: 0o700,
-    });
+    fs.writeFileSync(
+      exe,
+      `#!/bin/sh
+if [ "$*" = "funnel status --json" ]; then
+  echo '${JSON.stringify({ Foreground: { session: funnelConfig(url) } })}'
+  exit
+fi
+printf "%s\\n" "$@" > "$0.args"
+exec /bin/sleep 10
+`,
+      {
+        mode: 0o700,
+      },
+    );
     await assert.rejects(
       launch(target, 'http://127.0.0.1:8766', dir, () => {}, dir),
       /dedicated/,
@@ -271,4 +284,161 @@ test('foreground provider commands target only the ephemeral listener and stop t
     }
     assert.equal(exited, true);
   }
+});
+
+function funnelConfig(url: string, host = device, port = '443') {
+  const hp = host + ':' + port;
+  return {
+    TCP: { [port]: { HTTPS: true } },
+    Web: { [hp]: { Handlers: { '/': { Proxy: url } } } },
+    AllowFunnel: { [hp]: true },
+  };
+}
+
+test('Funnel JSON requires coherent HTTPS, public host and exact loopback handler in one session', async (t) => {
+  const dir = makeTempDir('route');
+  t.after(() => rmDir(dir));
+  const url = 'http://127.0.0.1:49235';
+  const config = funnelConfig(url);
+  const set = (value: unknown) =>
+    fs.writeFileSync(
+      dir + '/tailscale',
+      `#!/bin/sh
+[ "$*" = "funnel status --json" ] || exit 1
+echo '${JSON.stringify(value)}'
+`,
+      { mode: 0o700 },
+    );
+  for (const invalid of [
+    null,
+    {},
+    'No serve config',
+    funnelConfig(url + '0'),
+    funnelConfig(url, 'wrong.' + device),
+    funnelConfig(url, device, '8443'),
+    { ...config, AllowFunnel: { [device + ':443']: false } },
+    { ...config, TCP: { 443: { HTTPS: false } } },
+    { Foreground: { one: { TCP: config.TCP }, two: { Web: config.Web, AllowFunnel: config.AllowFunnel } } },
+  ]) {
+    set(invalid);
+    await assert.rejects(verifyFunnel(device, url, dir), /No matching|Unexpected Funnel route/);
+  }
+  set(config);
+  await verifyFunnel(device, url, dir);
+});
+
+test('blocked foreground startup is bounded, redacts prompts and reaps only its child', async (t) => {
+  const dir = makeTempDir('blocked');
+  t.after(() => rmDir(dir));
+  for (const [message, pattern] of [
+    ['Funnel is not enabled on your tailnet.', /tailnet admin/],
+    ['Access denied: check operator permissions', /Linux administrator/],
+    ['', /No matching/],
+  ] as const) {
+    fs.writeFileSync(
+      dir + '/tailscale',
+      `#!/bin/sh
+if [ "$*" = "funnel status --json" ]; then echo '{}'; exit; fi
+[ "$1" = funnel ] && [ "$2" = --https=443 ] || exit 2
+echo $$ > "$0.pid"
+echo "${message} https://evil.invalid/secret wsmcp_PRIVATE" >&2
+exec /bin/sleep 20
+`,
+      { mode: 0o700 },
+    );
+    const before = Date.now();
+    await assert.rejects(
+      launch(
+        { provider: 'tailscale', host: device },
+        'http://127.0.0.1:49561',
+        dir,
+        () => assert.fail(),
+        dir,
+        400,
+      ),
+      (err: Error) => {
+        assert.match(err.message, pattern);
+        assert.doesNotMatch(err.message, /evil|PRIVATE|secret/);
+        return true;
+      },
+    );
+    assert.ok(Date.now() - before < 5000);
+    assert.throws(() => process.kill(Number(fs.readFileSync(dir + '/tailscale.pid', 'utf8')), 0), {
+      code: 'ESRCH',
+    });
+  }
+});
+
+test('one-click restart pins the explicitly authenticated workspace key across dashboard restarts', async (t) => {
+  const root = makeTempDir('restart'),
+    dir = makeTempDir('controller');
+  fs.mkdirSync(root + '/src');
+  const { mock, log } = mockProvider();
+  let ctl = new Controller(dir, {}, mock);
+  t.after(async () => {
+    await ctl.close();
+    rmDir(root);
+    rmDir(dir);
+  });
+  const state = async () =>
+    (await ctl.dispatch('state', {})) as {
+      selected: string;
+      revision: string;
+      funnel?: { keyId: string; host: string };
+      remote: { url?: string; authenticated?: boolean; phase: string };
+      running: boolean;
+    };
+  const act = async (action: string, data = {}) => {
+    const { selected, revision } = await state();
+    return ctl.dispatch(action, { profileId: selected, revision, ...data });
+  };
+  await act('save', { root, dirs: ['src'], mode: 'read-only', port: await getFreePort(), name: 'Example' });
+  const generate = async (name: string) =>
+    (
+      (await act('generate', {
+        name,
+        scopes: ['read'],
+        expiresAt: new Date(Date.now() + 3600000).toISOString(),
+      })) as { token: string }
+    ).token;
+  const other = await generate('other');
+  const key = await generate('chosen');
+  const start = { host: device, confirm: true };
+  await assert.rejects(act('connect', start), /Select/);
+  await assert.rejects(act('connect', { ...start, key: 'invalid' }), /Paste/);
+  assert.equal((await state()).running, false);
+  await act('connect', { ...start, key });
+  const saved = (await state()).funnel!;
+  assert.ok(saved.keyId);
+  assert.ok(!fs.readFileSync(dir + '/profiles.json', 'utf8').includes(key));
+  await ctl.close();
+  ctl = new Controller(dir, {}, mock);
+  assert.deepEqual((await state()).funnel, saved);
+  await assert.rejects(act('connect', { ...start, host: 'wrong.example.ts.net' }));
+  await assert.rejects(act('connect', { ...start, confirm: false }));
+  await act('connect', start);
+  assert.equal((await state()).remote.authenticated, false);
+  assert.equal((await state()).remote.url, undefined);
+  const post = (token: string) =>
+    httpRequest(Number(new URL(log.url).port), {
+      method: 'POST',
+      path: '/mcp',
+      headers: { Host: device, Authorization: 'Bearer ' + token },
+    });
+  assert.equal((await post(other)).status, 401);
+  assert.equal((await post(key)).status, 415);
+  const check = mock.checkPublic;
+  mock.checkPublic = async () => {
+    throw new DnsError('DNS pending');
+  };
+  await act('checkPublic');
+  assert.equal((await state()).remote.phase, 'dns');
+  assert.equal((await state()).remote.url, undefined);
+  mock.checkPublic = check;
+  await act('checkPublic');
+  assert.equal((await state()).remote.url, 'https://' + device + '/mcp');
+  await act('revoke', { id: saved.keyId });
+  await assert.rejects(act('connect', start), /Select/);
+  assert.equal(log.starts, 2);
+  assert.equal(log.stops, 2);
 });

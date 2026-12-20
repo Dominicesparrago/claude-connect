@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,7 +28,10 @@ export type Route = z.infer<typeof route>;
 
 async function read(command: string, ...args: string[]) {
   try {
-    const { stdout, stderr } = await promisify(execFile)(command, args, { timeout: 3000 });
+    const { stdout, stderr } = await promisify(execFile)(command, args, {
+      timeout: 3000,
+      killSignal: 'SIGKILL',
+    });
     return (args.includes('--help') ? stdout + stderr : stdout).trim();
   } catch (e) {
     // Some CLI builds print help and return a usage exit code.
@@ -129,12 +133,74 @@ export function ingress(target: Extract<Route, { provider: 'cloudflare' }>, url:
   };
 }
 
+export class SetupError extends ControlError {}
+export class DnsError extends ControlError {}
+
+const approval =
+  'Ask the tailnet admin to enable HTTPS certificates and grant this device the Funnel node attribute in the Tailscale admin console, then retry.';
+const permission =
+  'Ask the Linux administrator to review Tailscale operator access for your desktop account (tailscale set --operator), then retry. Keep the dashboard unprivileged.';
+const missing = 'No matching public Funnel route. First-use approval may be pending. ' + approval;
+
+function setupHint(output: string) {
+  if (
+    /permission denied|access denied|--operator|operator (?:access|permissions)|not permitted|must be root|sudo tailscale|access refused/i.test(
+      output,
+    )
+  )
+    return permission;
+  if (
+    /not enabled|is disabled|enable (?:funnel|https)|approval required|not allowed|funnel.*policy|login\.tailscale\.com\/f\/|certificate.*required/i.test(
+      output,
+    )
+  )
+    return approval;
+}
+
+export async function verifyFunnel(host: string, url: string, binPath = process.env.PATH) {
+  let config;
+  try {
+    const { stdout } = await promisify(execFile)('tailscale', ['funnel', 'status', '--json'], {
+      timeout: 1500,
+      killSignal: 'SIGKILL',
+      maxBuffer: 256 * 1024,
+      env: { HOME: os.homedir(), PATH: binPath },
+    });
+    config = stdout.trim() === 'No serve config' ? null : JSON.parse(stdout);
+  } catch (e) {
+    const hint = e instanceof Error && 'stderr' in e ? setupHint(String(e.stderr)) : undefined;
+    throw new SetupError(
+      hint ||
+        'Cannot read Funnel configuration. Check tailscale funnel status --json and desktop operator access.',
+    );
+  }
+  const hp = host + ':443';
+  // A foreground session owns a complete ServeConfig. Never combine evidence across sessions.
+  const exact = z.strictObject({
+    TCP: z.strictObject({ '443': z.strictObject({ HTTPS: z.literal(true) }) }),
+    Web: z.strictObject({
+      [hp]: z.object({ Handlers: z.strictObject({ '/': z.strictObject({ Proxy: z.literal(url) }) }) }),
+    }),
+    AllowFunnel: z.strictObject({ [hp]: z.literal(true) }),
+  });
+  const foreground = z.strictObject({
+    Foreground: z.record(z.string(), exact).refine((entries) => Object.keys(entries).length === 1),
+  });
+  if (!exact.safeParse(config).success && !foreground.safeParse(config).success)
+    throw new SetupError(
+      config && Object.keys(config).length
+        ? 'Unexpected Funnel route. Inspect tailscale funnel status --json and retry on an unused node. Leave unrelated routes intact.'
+        : missing,
+    );
+}
+
 export async function launch(
   target: Route,
   url: string,
   dir: string,
-  onExit: () => void,
+  onExit: (hint?: string) => void,
   binPath = process.env.PATH,
+  startupMs = 8000,
 ) {
   if (!/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(url) || new URL(url).port === '8766')
     throw new ControlError('Expected a dedicated loopback MCP listener.');
@@ -144,13 +210,28 @@ export async function launch(
   const child = spawn(
     funnel ? 'tailscale' : 'cloudflared',
     funnel ? ['funnel', '--https=443', url] : ['tunnel', '--config', file, 'run', target.tunnel],
-    { stdio: 'ignore', env: { HOME: os.homedir(), PATH: binPath } },
+    { stdio: ['ignore', 'pipe', 'pipe'], env: { HOME: os.homedir(), PATH: binPath } },
   );
-  child.once('exit', onExit);
+  let ready = false;
+  let exited = false;
+  let hint: string | undefined;
+  for (const stream of [child.stdout, child.stderr]) {
+    let tail = '';
+    stream.setEncoding('utf8');
+    stream.on('data', (chunk: string) => {
+      if (!funnel || hint) return;
+      tail = (tail + chunk).slice(-4096);
+      hint = setupHint(tail);
+    });
+  }
+  child.once('exit', () => {
+    exited = true;
+    if (ready) onExit(hint);
+  });
   await once(child, 'spawn').catch(() => {
     throw new ControlError('Provider could not start. Check installation and permissions.');
   });
-  return async () => {
+  const stop = async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
     const exited = once(child, 'exit');
     child.kill('SIGTERM');
@@ -161,6 +242,27 @@ export async function launch(
       clearTimeout(timer);
     }
   };
+  if (funnel) {
+    const deadline = performance.now() + startupMs;
+    try {
+      while (true) {
+        if (hint || exited) throw new SetupError(hint || 'Funnel exited before publishing. ' + missing);
+        try {
+          await verifyFunnel(target.host, url, binPath);
+          if (!exited && !hint) break;
+        } catch (error) {
+          if (!(error instanceof SetupError) || error.message === permission) throw error;
+          if (performance.now() >= deadline) throw new SetupError(hint || error.message);
+          await delay(250);
+        }
+      }
+    } catch (error) {
+      await stop();
+      throw error;
+    }
+  }
+  ready = true;
+  return stop;
 }
 
 const reserved = new BlockList();
@@ -196,7 +298,9 @@ export async function probeAddresses(
 ) {
   const ip = addresses[0].find((x) => !reserved.check(x)) ?? addresses[1].find((x) => /^[23]/.test(x));
   if (!ip)
-    throw new ControlError('No public DNS address. Check propagation and split DNS (especially MagicDNS).');
+    throw new DnsError(
+      'No public DNS address yet. Allow time for propagation, then retry Verify HTTPS. If it persists, check public DNS reachability.',
+    );
   await new Promise<void>((resolve, reject) => {
     const fail = () =>
       reject(
@@ -230,4 +334,4 @@ export async function probeAddresses(
     req.end();
   });
 }
-export const providers = { diagnose, validateRoute, launch, checkPublic };
+export const providers = { diagnose, validateRoute, launch, verifyFunnel, checkPublic };

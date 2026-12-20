@@ -162,43 +162,155 @@ function remotePage() {
   const r = state.remote,
     key = state.tokens.find((k) => k.id === r.keyId);
   const eligible = keys().filter((k) => k.expiresAt && k.scopes.includes('read'));
-  const ready = r.checked && key?.active && Date.now() - r.checked < 300000;
-  const status = ready ? 'Verified' : r.active ? 'Tunnel running · unverified' : 'Off';
+  const saved = eligible.find((k) => k.id === state.funnel?.keyId);
+  const ready =
+    r.url &&
+    r.checked &&
+    key?.active &&
+    key.expiresAt &&
+    key.scopes.includes('read') &&
+    Date.now() - r.checked < 300000;
+  const status = ready
+    ? 'Verified'
+    : {
+        prepared: 'Local authentication passed',
+        starting: 'Starting…',
+        setup: 'Setup required',
+        route: 'Funnel route verified · HTTPS unchecked',
+        checking: 'Checking HTTPS…',
+        unverified: 'HTTPS unchecked',
+        dns: 'DNS pending',
+        failed: 'HTTPS check failed',
+      }[r.phase] || 'Off';
   return (
-    header(page, btn('detect', 'Auto-configure', 'pulse', 'primary', '', r.active)) +
-    `<div class="tags">${pill('Private dashboard · 8766', true)}${pill('Local MCP · ' + (state.running ? 'Running' : 'Off'), state.running)}${pill('Public HTTPS · ' + status, ready)}</div>
-    <p>Use the workspace selector for an existing project, or add a narrow folder in Workspaces. Auto-configure checks this computer without publishing or changing DNS.</p>` +
-    card(
-      '1 · Review workspace',
-      'Workspaces',
-      `<p>${esc(profile.root)} · ${modeName(profile.mode)}</p><div class="tags">${profile.dirs.map((x) => pill(x)).join('')}</div>
-    <p>${eligible.length} expiring read keys available. Reuse a saved key. Manage expiration in API keys.</p><div class="buttons">
-    ${!eligible.length ? btn('page', 'Manage keys', 'API keys', '', 'API keys') : ''}
-    ${!state.running && eligible.length ? btn('start', 'Activate local MCP', 'play') : ''}</div>`,
+    header(
+      page,
+      r.prepared ? '' : btn(saved ? 'resume' : 'guided', 'Start with Tailscale', 'play', 'primary'),
     ) +
+    `<div class="tags">${pill('Private dashboard · 8766', true)}${pill('Local MCP · ' + (state.running ? 'Running' : 'Off'), state.running)}${pill('Public HTTPS · ' + status, ready)}</div>
+    <p>${esc(profile.name)} · ${esc(modeName(profile.mode))} · ${esc(profile.root)} · ${esc(profile.dirs.join(', '))}</p>` +
     card(
-      '2 · Public tunnel',
+      'Remote connection',
       'shield',
       `
     ${r.error ? '<p class="warn">' + esc(r.error) + '</p>' : ''}
     ${
       r.prepared
         ? `<p>${esc(r.target.provider)} · <code>${esc(r.target.host)}</code></p>
-    <p>Local authentication passed · ${esc(key?.name)} · ${esc(key?.scopes.join(', '))} · Expires ${date(key?.expiresAt)}</p>
+    <p>${r.authenticated ? 'Local authentication passed' : 'Key metadata and local 401 checked'} · ${esc(key?.name)} · ${esc(key?.scopes.join(', '))} · Expires ${date(key?.expiresAt)}</p>
     <div class="buttons">${r.active ? btn('checkPublic', 'Verify HTTPS', 'pulse') : btn('publish', 'Start public tunnel', 'play', 'primary')}
     ${btn('remoteStop', r.active ? 'Stop remote access' : 'Discard setup', 'stop', 'danger')}</div>`
-        : '<p>Prefer Tailscale Funnel for personal use without a domain. For your own domain, use a dedicated named Cloudflare Tunnel.</p>'
+        : saved
+          ? `<p>Start publishes only /mcp over public HTTPS at ${esc(state.funnel.host)} until stopped. The dashboard stays private.</p>
+        <p>${esc(saved.name)} · ${esc(saved.scopes.join(', '))} · Expires ${date(saved.expiresAt)}</p>
+        ${btn('guided', 'Change Tailscale setup')}`
+          : '<p>Use your existing expiring MCP key to publish this workspace with Funnel.</p>'
     }`,
     ) +
     card(
-      '3 · Connect Claude.ai',
+      'Connect Claude.ai',
       'arrow',
       `
     ${ready ? `<div class="endpoint"><code>${esc(r.url)}</code>${btn('copyRemote', 'Copy HTTPS URL', 'copy')}</div><small>TLS and anonymous 401 verified ${date(r.checked)}</small>` : '<p>Verify HTTPS to unlock the URL. Checks send no credentials.</p>'}
-    <p>Customize → Connectors → Add → Custom → Web. Paste the verified URL. Choose No sign in and set the Authorization request header to <code>Bearer YOUR_KEY</code>. Never paste a key into the URL or chat.</p>
+    <p>Claude.ai needs your original bearer key in its private credential field. Customize → Connectors → Add → Custom → Web. Paste the verified URL. Choose No sign in and set the Authorization request header to <code>Bearer YOUR_KEY</code>. Never paste a key into the URL or chat.</p>
     <p>Enable the connector in a new chat and ask “Call workspace_info and report the allowed directories and access mode.”</p>`,
+    ) +
+    card(
+      'Advanced',
+      'pulse',
+      `<p>Check provider and DNS settings or configure a named Cloudflare tunnel.</p>
+    <div class="buttons">${btn('detect', 'Auto-configure', 'pulse', '', '', r.active)}
+    ${!eligible.length ? btn('page', 'Manage keys', 'API keys', '', 'API keys') : ''}
+    ${!state.running && eligible.length ? btn('start', 'Activate local MCP', 'play') : ''}</div>`,
     )
   );
+}
+
+async function finishConnection() {
+  $('#progress').textContent = 'Funnel route verified. Checking DNS and HTTPS…';
+  try {
+    await refresh();
+    if (state.remote.active) await mutate('checkPublic');
+  } finally {
+    dialog.close();
+  }
+}
+
+function guided() {
+  if (!keys().some((k) => k.expiresAt && k.scopes.includes('read'))) {
+    if (keys().some((k) => k.scopes.includes('read')))
+      return modal(
+        'Expiring key required',
+        '<p>In API keys, choose Change expiration on an existing read key. Then retry with the same key.</p>' +
+          btn('manageExpiry', 'Open API keys', 'API keys', 'primary'),
+      );
+    return modal(
+      'Expiring key required',
+      '<p>Create an expiring read key for this workspace, then retry.</p>' +
+        btn('generate', 'Create API key', 'plus', 'primary'),
+    );
+  }
+  modal(
+    'Start with Tailscale',
+    `
+    <p>${esc(profile.name)} · ${esc(modeName(profile.mode))}<br>${esc(profile.root)}</p>
+    <div class="tags">${profile.dirs.map((d) => pill(d)).join('')}</div>
+    <p id="device" role="status">Detecting Tailscale…</p>
+    <label>Expiring MCP API key<input name="key" required type="password" autocomplete="off" maxlength="512"></label>
+    <p id="permissions" aria-live="polite"></p>
+    <p>Start activates local MCP if needed and publishes only /mcp on public HTTPS through Funnel until stopped. Anyone with this key can use its permissions. We remember the key ID and hostname for one-click starts. The dashboard stays private.</p>
+    <p role="status" id="progress"></p>`,
+    'connect',
+    'Start',
+  );
+  const form = $('#modal'),
+    input = form.elements.key,
+    button = form.querySelector('[data-submit]');
+  let valid = false;
+  const update = () => (button.disabled = !valid || !form.dataset.host);
+  update();
+  input.oninput = async () => {
+    const key = input.value.trim();
+    valid = false;
+    update();
+    const label = form.querySelector('#permissions');
+    label.textContent = key ? 'Checking key…' : '';
+    if (!key) return;
+    try {
+      const { id } = await api('inspectKey', { key, profileId: state.selected, revision: state.revision });
+      if (key !== input.value.trim()) return;
+      const token = keys().find((k) => k.id === id);
+      if (!token) throw Error('Refresh the workspace and retry.');
+      label.textContent =
+        token.name + ' · ' + token.scopes.join(', ') + ' · Expires ' + date(token.expiresAt);
+      valid = true;
+      update();
+    } catch (e) {
+      if (key === input.value.trim()) label.textContent = e.message;
+    }
+  };
+  const detect = async () => {
+    const device = form.querySelector('#device');
+    device.textContent = 'Detecting Tailscale…';
+    try {
+      const d = await api('detect');
+      if (!d.tailscale || !d.funnel) throw Error('Install or update Tailscale with Funnel support.');
+      if (!d.loggedIn) throw Error('Sign in on the desktop with tailscale login.');
+      if (!d.host || d.magicDNS === false)
+        throw Error('Ask the tailnet admin to check MagicDNS for this device.');
+      device.textContent = 'Signed in · ' + d.host;
+      form.dataset.host = d.host;
+      update();
+    } catch (e) {
+      device.textContent = e.message + ' ';
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.textContent = 'Retry';
+      retry.onclick = detect;
+      device.append(retry);
+    }
+  };
+  void detect();
 }
 
 async function wizard() {
@@ -445,13 +557,44 @@ document.addEventListener('click', (e) => {
       return;
     }
     switch (action) {
+      case 'manageExpiry':
+        dialog.close();
+        page = 'API keys';
+        return render();
+      case 'resume':
+        modal(
+          'Starting Tailscale',
+          '<p id="progress" role="status">Starting local MCP and checking the public Funnel route…</p>',
+        );
+        try {
+          await api('connect', {
+            host: state.funnel.host,
+            confirm: true,
+            profileId: state.selected,
+            revision: state.revision,
+          });
+          await finishConnection();
+        } catch (e) {
+          dialog.close();
+          await refresh();
+          throw e;
+        }
+        return;
+      case 'guided':
+        return guided();
       case 'detect':
         return wizard();
       case 'remoteStop':
       case 'checkPublic':
         return mutate(action);
       case 'copyRemote':
-        if (Date.now() - state.remote.checked >= 300000) throw Error('Verify HTTPS again.');
+        await refresh();
+        if (
+          !state.remote.url ||
+          !state.tokens.some((k) => k.id === state.remote.keyId && k.active) ||
+          Date.now() - state.remote.checked >= 300000
+        )
+          throw Error('Verify HTTPS again.');
         await navigator.clipboard.writeText(state.remote.url);
         return notify('URL copied');
       case 'publish':
@@ -557,6 +700,28 @@ document.addEventListener('submit', (e) => {
       return refresh();
     }
     const { submit, id } = e.target.querySelector('[data-submit]').dataset;
+    if (submit === 'connect') {
+      const progress = $('#progress');
+      const input = e.target.elements.key;
+      input.readOnly = true;
+      progress.textContent = 'Starting local MCP and checking the public Funnel route…';
+      $('dialog [role=alert]').textContent = '';
+      try {
+        await api('connect', {
+          key: data.key.trim(),
+          host: e.target.dataset.host,
+          confirm: true,
+          profileId: state.selected,
+          revision: state.revision,
+        });
+      } catch (e) {
+        input.readOnly = false;
+        progress.textContent = 'Setup required · Retry with Start';
+        throw e;
+      }
+      input.value = '';
+      return finishConnection();
+    }
     if (submit === 'prepare') {
       const { provider, device, host, tunnel, key } = data;
       return mutate('prepare', {
@@ -565,7 +730,14 @@ document.addEventListener('submit', (e) => {
       });
     }
     if (submit === 'publish') {
-      await mutate('publish', { confirm: true });
+      $('dialog [role=alert]').textContent = 'Starting provider and checking route…';
+      try {
+        await mutate('publish', { confirm: true });
+      } catch (e) {
+        dialog.close();
+        await refresh();
+        throw e;
+      }
       if (state.remote.active) await mutate('checkPublic');
       return;
     }

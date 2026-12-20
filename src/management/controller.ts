@@ -6,7 +6,7 @@ import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { loadConfig, isPathInside } from '../config.ts';
-import { TokenStore } from '../authentication/tokens.ts';
+import { TokenStore, type TokenSummary } from '../authentication/tokens.ts';
 import { AsyncMutex } from '../filesystem/lock.ts';
 import { PathLockManager } from '../filesystem/pathlock.ts';
 import { loadIgnoreMatcher } from '../filesystem/ignore.ts';
@@ -19,7 +19,7 @@ import { VERSION } from '../version.ts';
 import { AppError } from '../utilities/errors.ts';
 
 import { Remote } from './remote.ts';
-import { ControlError, providers } from './providers.ts';
+import { ControlError, providers, hostname } from './providers.ts';
 import type { ToolEnv } from '../tools/env.ts';
 export { ControlError };
 
@@ -41,7 +41,12 @@ const profile = z.object({
   mode: z.enum(['read-only', 'review', 'edit']),
   port: z.int().min(1024).max(65535),
 });
-const stored = profile.extend({ tokenFile: label, backupDir: label });
+const funnelHost = hostname.refine((h) => h.endsWith('.ts.net'));
+const stored = profile.extend({
+  tokenFile: label,
+  backupDir: label,
+  funnel: z.object({ host: funnelHost, keyId: z.string().min(1).max(128) }).optional(),
+});
 const settings = z.object({ selected: z.uuid().nullable(), profiles: z.array(stored).max(100) });
 type Settings = z.infer<typeof settings>;
 type Profile = z.infer<typeof stored>;
@@ -56,6 +61,10 @@ const scopes = z
   .max(3)
   .refine((x) => x.includes('read'));
 const credentials = z.object({ scopes, expiresAt });
+
+function eligibleKey(tokens: TokenSummary[], keyId?: string) {
+  return tokens.some((t) => t.id === keyId && t.active && t.expiresAt && t.scopes.includes('read'));
+}
 
 function probe(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -184,7 +193,8 @@ export class Controller {
       profiles: this.config.profiles.map((x) => profile.parse(x)),
       selected: this.config.selected,
       running: !!this.running,
-      remote: this.remote.state,
+      funnel: p?.funnel,
+      remote: await this.remote.refreshRoute(),
       startedAt: this.startedAt,
       lastUse: this.lastUse,
       endpoint: p ? host + '/mcp' : '',
@@ -195,9 +205,14 @@ export class Controller {
     if (!p) return base;
     try {
       const { tokens, backups } = this.resolve(p);
+      const summaries = tokens.listForWorkspace();
+      if (base.remote.prepared && !eligibleKey(summaries, base.remote.keyId)) {
+        await this.remote.close('Key unavailable. Select an active expiring read key for this workspace.');
+        base.remote = this.remote.state;
+      }
       return {
         ...base,
-        tokens: tokens.listForWorkspace(),
+        tokens: summaries,
         operations: (await backups.list()).slice(0, 200),
         storageBytes: await backups.totalBytes(),
       };
@@ -206,8 +221,8 @@ export class Controller {
     }
   }
 
-  private async stop() {
-    await this.remote.close();
+  private async stop(error?: string) {
+    await this.remote.close(error);
     this.runtime = undefined;
     await this.running?.close();
     this.running = undefined;
@@ -283,6 +298,44 @@ export class Controller {
     }
     if (!current) throw new ControlError('Add a workspace first.');
     const { cfg, guard, tokens, backups } = this.resolve(current);
+    if (action === 'connect' || action === 'inspectKey') {
+      if (!revision || !profileId || this.env.CODESPACE_NAME)
+        throw new ControlError('Refresh Remote Access on your desktop outside Codespaces.');
+      if (this.remote.state.prepared) throw new ControlError('Stop or discard the existing setup first.');
+      const { key } = z.object({ key: z.string().max(512).optional() }).parse(data);
+      let keyId = current.funnel?.keyId;
+      if (key !== undefined || action === 'inspectKey') {
+        const verified = tokens.verify(key || '');
+        if (!verified.ok || !verified.token.expiresAt || !verified.token.scopes.includes('read'))
+          throw new ControlError('Paste an active expiring read key for this workspace.');
+        keyId = verified.token.id;
+        if (action === 'inspectKey') return { id: keyId };
+      }
+      const { host } = z.object({ host: funnelHost, confirm: z.literal(true) }).parse(data);
+      if (!keyId || (!key && host !== current.funnel?.host) || !eligibleKey(tokens.listForWorkspace(), keyId))
+        throw new ControlError('Select an active expiring read key for this workspace first.');
+      const local = !this.running;
+      try {
+        if (local) await this.act('start', { revision, profileId });
+        await this.remote.prepare(this.runtime!, { provider: 'tailscale', host }, keyId, key);
+        await this.remote.activate(this.dir);
+        if (!eligibleKey(tokens.listForWorkspace(), keyId))
+          throw new ControlError('Key unavailable. Select an active expiring read key for this workspace.');
+        if (key) {
+          const updated = { ...current, funnel: { host, keyId } };
+          this.persist({
+            ...this.config,
+            profiles: this.config.profiles.map((p) => (p === current ? updated : p)),
+          });
+        } else this.revision = randomUUID();
+      } catch (error) {
+        const reason = message(error);
+        if (local) await this.stop(reason);
+        else await this.remote.close(reason);
+        throw error;
+      }
+      return {};
+    }
     if (['prepare', 'publish', 'checkPublic'].includes(action)) {
       if (!this.runtime || !revision || !profileId)
         throw new ControlError('Activate local MCP and refresh the workspace first.');
@@ -297,9 +350,7 @@ export class Controller {
         await this.remote.prepare(this.runtime, route, verified.token.id, key);
         this.revision = randomUUID();
       } else {
-        if (
-          !tokens.listForWorkspace().some((t) => t.id === this.remote.state.keyId && t.active && t.expiresAt)
-        ) {
+        if (!eligibleKey(tokens.listForWorkspace(), this.remote.state.keyId)) {
           await this.remote.close();
           throw new ControlError('Key unavailable. Prepare again with a valid expiring key.');
         }
