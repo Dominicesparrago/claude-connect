@@ -34,29 +34,36 @@ try {
   const token = await p.inputValue('#secret');
   assert.ok(token.startsWith('wsmcp_'));
   await click('Done');
-  await click('Remote Access');
-  await click('Start with Tailscale');
-  await p.fill('dialog [name=key]', 'invalid');
-  await wait('Paste an active expiring read key for this workspace.');
-  assert.ok(await p.getByRole('button', { name: 'Start', exact: true }).isDisabled());
-  assert.equal(log.starts, 0);
-  await p.fill('dialog [name=key]', token);
-  await p
-    .locator('#permissions')
-    .getByText(/read.*Expires/)
-    .waitFor();
+  const picker = p.locator('#remote-key');
+  const firstId = await picker.inputValue();
+  assert.ok(firstId);
+  assert.match(await picker.locator('option:checked').innerText(), /read.*Expires/);
+  assert.equal(await p.locator('[name=key]').count(), 0);
+  const sizes = async () => {
+    for (const width of [320, 360, 390, 768, 1024, 1440]) {
+      await p.setViewportSize({ width, height: 850 });
+      const overflow = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      console.log(width, overflow);
+      assert.equal(overflow, 0);
+    }
+  };
+  await sizes();
   log.missing = true;
-  await click('Start');
+  await click('Start with Tailscale');
   await wait('No matching public Funnel route. Check tailscale funnel status --json.');
   assert.equal(log.checks, 0);
   assert.equal(await p.getByText('Copy HTTPS URL').count(), 0);
   await assert.rejects(httpRequest(port, { path: '/health' }));
   await assert.rejects(httpRequest(Number(new URL(log.url).port), { path: '/mcp' }));
   log.missing = false;
-  await click('Start');
+  await click('Start with Tailscale');
   await wait('Copy HTTPS URL');
   assert.equal(log.checks, 1);
   assert.equal((await httpRequest(port, { path: '/health' })).status, 200);
+  await sizes();
+  await wait('https://desktop.example.ts.net/mcp');
+  await click('Remote Access');
+  await wait('https://desktop.example.ts.net/mcp');
   log.lost = true;
   await click('Copy HTTPS URL');
   await wait('Public HTTPS · Setup required');
@@ -66,12 +73,6 @@ try {
   await click('Overview');
   await wait('Server running');
 
-  for (const width of [320, 360, 390, 768, 1024, 1440]) {
-    await p.setViewportSize({ width, height: 850 });
-    const overflow = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
-    console.log(width, overflow);
-    assert.equal(overflow, 0);
-  }
   await click('Remote Access');
   log.unsupported = true;
   await click('Auto-configure');
@@ -96,7 +97,7 @@ try {
   await wait('TLS failed');
   assert.equal(await p.getByText('Copy HTTPS URL').count(), 0);
   log.fail = false;
-  await click('Verify HTTPS');
+  await click('Retry HTTPS verification');
   await wait('Copy HTTPS URL');
   assert.equal(log.starts, 3);
   const remotePort = Number(new URL(log.url).port);
@@ -113,7 +114,6 @@ try {
   await click('Overview');
   await click('Stop server');
   await wait('Server stopped');
-  await click('Remote Access');
   const startRequests = [];
   p.on('request', (req) => {
     if (req.url().endsWith('/api/connect')) startRequests.push(req.postDataJSON());
@@ -126,6 +126,7 @@ try {
   await wait('URL copied');
   assert.equal(await p.evaluate(() => navigator.clipboard.readText()), 'https://' + host + '/mcp');
   assert.equal(startRequests.length, 1);
+  assert.equal(startRequests[0].keyId, firstId);
   assert.ok(!('key' in startRequests[0]));
   assert.equal(await p.getByText(/Local authentication passed/).count(), 0);
   await p.getByText(/Key metadata and local 401 checked/).waitFor();
@@ -179,6 +180,36 @@ try {
   await click('Overview');
   await click('Stop server');
   await wait('Server stopped');
+  assert.ok(await p.locator('[data-action=connect]').isDisabled());
+  const file = temp + '/controller/' + (await ctl.dispatch('state', {})).selected + '/tokens.json';
+  const fixture = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const base = { ...fixture.tokens[0], revokedAt: undefined };
+  fixture.tokens.push(
+    { ...base, id: 'expired', expiresAt: new Date(0).toISOString() },
+    { ...base, id: 'foreign', audience: 'different-workspace' },
+  );
+  fs.writeFileSync(file, JSON.stringify(fixture));
+  for (const name of ['First', 'Second']) {
+    await click('API keys');
+    await click('New key');
+    await p.fill('dialog [name=name]', name);
+    await click('Create key');
+    await wait('Save your API key');
+    await click('Done');
+    await click('Overview');
+  }
+  assert.equal(await picker.inputValue(), '');
+  assert.equal(await picker.locator('option').count(), 3);
+  assert.ok(await p.locator('[data-action=connect]').isDisabled());
+  const chosen = await picker.locator('option').last().getAttribute('value');
+  await picker.selectOption(chosen);
+  await click('Start with Tailscale');
+  await wait('Copy HTTPS URL');
+  assert.equal(startRequests.at(-1).keyId, chosen);
+  await click('Stop remote access');
+  await wait('Remote access stopped');
+  assert.equal(await picker.inputValue(), chosen);
+  assert.equal(await p.getByText('Copy HTTPS URL').count(), 0);
   await click('Diagnostics');
   await wait('Storage');
   await click('Close');

@@ -285,6 +285,7 @@ export class Controller {
       const dir = path.join(this.dir, uuid);
       const p = {
         ...input,
+        funnel: input.id ? current?.funnel : undefined,
         id: uuid,
         tokenFile: input.id ? current!.tokenFile : path.join(dir, 'tokens.json'),
         backupDir: input.id ? current!.backupDir : path.join(dir, 'backups'),
@@ -298,30 +299,33 @@ export class Controller {
     }
     if (!current) throw new ControlError('Add a workspace first.');
     const { cfg, guard, tokens, backups } = this.resolve(current);
-    if (action === 'connect' || action === 'inspectKey') {
+    if (action === 'connect') {
       if (!revision || !profileId || this.env.CODESPACE_NAME)
         throw new ControlError('Refresh Remote Access on your desktop outside Codespaces.');
       if (this.remote.state.prepared) throw new ControlError('Stop or discard the existing setup first.');
-      const { key } = z.object({ key: z.string().max(512).optional() }).parse(data);
-      let keyId = current.funnel?.keyId;
-      if (key !== undefined || action === 'inspectKey') {
-        const verified = tokens.verify(key || '');
-        if (!verified.ok || !verified.token.expiresAt || !verified.token.scopes.includes('read'))
-          throw new ControlError('Paste an active expiring read key for this workspace.');
-        keyId = verified.token.id;
-        if (action === 'inspectKey') return { id: keyId };
-      }
-      const { host } = z.object({ host: funnelHost, confirm: z.literal(true) }).parse(data);
-      if (!keyId || (!key && host !== current.funnel?.host) || !eligibleKey(tokens.listForWorkspace(), keyId))
+      const { host, keyId: selected } = z
+        .object({
+          host: funnelHost,
+          confirm: z.literal(true),
+          keyId: id.optional(),
+          key: z.never().optional(),
+        })
+        .parse(data);
+      const keyId = selected ?? current.funnel?.keyId;
+      if (
+        !keyId ||
+        (!selected && host !== current.funnel?.host) ||
+        !eligibleKey(tokens.listForWorkspace(), keyId)
+      )
         throw new ControlError('Select an active expiring read key for this workspace first.');
       const local = !this.running;
       try {
         if (local) await this.act('start', { revision, profileId });
-        await this.remote.prepare(this.runtime!, { provider: 'tailscale', host }, keyId, key);
+        await this.remote.prepare(this.runtime!, { provider: 'tailscale', host }, keyId);
         await this.remote.activate(this.dir);
         if (!eligibleKey(tokens.listForWorkspace(), keyId))
           throw new ControlError('Key unavailable. Select an active expiring read key for this workspace.');
-        if (key) {
+        if (selected) {
           const updated = { ...current, funnel: { host, keyId } };
           this.persist({
             ...this.config,

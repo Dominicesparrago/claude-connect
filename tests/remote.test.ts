@@ -369,7 +369,7 @@ exec /bin/sleep 20
   }
 });
 
-test('one-click restart pins the explicitly authenticated workspace key across dashboard restarts', async (t) => {
+test('one-click restart pins the explicitly selected workspace key across dashboard restarts', async (t) => {
   const root = makeTempDir('restart'),
     dir = makeTempDir('controller');
   fs.mkdirSync(root + '/src');
@@ -405,11 +405,34 @@ test('one-click restart pins the explicitly authenticated workspace key across d
   const key = await generate('chosen');
   const start = { host: device, confirm: true };
   await assert.rejects(act('connect', start), /Select/);
-  await assert.rejects(act('connect', { ...start, key: 'invalid' }), /Paste/);
+  const file = dir + '/' + (await state()).selected + '/tokens.json';
+  const original = fs.readFileSync(file, 'utf8');
+  const keyId = JSON.parse(original).tokens.find((k: { name: string }) => k.name === 'chosen').id;
+  const selection = { ...start, keyId };
+  await assert.rejects(act('connect', { ...selection, key }));
+  for (const change of [
+    { audience: 'another-workspace' },
+    { scopes: ['edit'] },
+    { expiresAt: undefined },
+    { expiresAt: new Date(0).toISOString() },
+    { revokedAt: new Date().toISOString() },
+  ]) {
+    const fixture = JSON.parse(original);
+    Object.assign(
+      fixture.tokens.find((k: { id: string }) => k.id === keyId),
+      change,
+    );
+    fs.writeFileSync(file, JSON.stringify(fixture));
+    await assert.rejects(act('connect', selection), /Select/);
+  }
+  fs.writeFileSync(file, original);
+  assert.equal(log.starts, 0);
   assert.equal((await state()).running, false);
-  await act('connect', { ...start, key });
+  await act('connect', selection);
+  assert.equal((await state()).remote.authenticated, false);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
   const saved = (await state()).funnel!;
-  assert.ok(saved.keyId);
+  assert.equal(saved.keyId, keyId);
   assert.ok(!fs.readFileSync(dir + '/profiles.json', 'utf8').includes(key));
   await ctl.close();
   ctl = new Controller(dir, {}, mock);
