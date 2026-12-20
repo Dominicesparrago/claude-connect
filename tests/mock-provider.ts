@@ -1,0 +1,39 @@
+import { route, ControlError, type providers } from '../src/management/providers.ts';
+export const device = 'desktop.example.ts.net';
+export function mockProvider() {
+  const log = { starts: 0, stops: 0, checks: 0, url: '', fail: false, unsupported: false, exit: () => {} };
+  const mock: typeof providers = {
+    diagnose: async () => ({
+      tailscale: true,
+      loggedIn: true,
+      funnel: !log.unsupported,
+      host: device,
+      magicDNS: true,
+      network: true,
+      resolved: false,
+      warning: true,
+      stub: false,
+      cloudflare: !log.unsupported,
+    }),
+    validateRoute: async (input) => {
+      const parsed = route.safeParse(input);
+      if (!parsed.success) throw new ControlError('Invalid route');
+      return parsed.data;
+    },
+    launch: async (_target, url, _dir, onExit) => {
+      log.starts++;
+      log.url = url;
+      log.exit = onExit;
+      return async () => {
+        log.stops++;
+      };
+    },
+    checkPublic: async (...args) => {
+      if (args.length !== 2 || args[0] !== device || !/^[a-f0-9-]{36}$/.test(args[1]))
+        throw Error('Unexpected arguments');
+      log.checks++;
+      if (log.fail) throw new ControlError('TLS failed');
+    },
+  };
+  return { log, mock };
+}

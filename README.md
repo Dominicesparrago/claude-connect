@@ -1,6 +1,29 @@
 # Claude Connect
 
-Run a standalone Streamable HTTP MCP server alongside any trusted GitHub Codespaces project. Give Claude access to selected folders with read-only, review or edit permissions. The server exposes 30 tools for files, search, previews, controlled changes and read-only Git inspection. No changes to the target application are required.
+Run a standalone Streamable HTTP MCP server on a Linux desktop or alongside a trusted GitHub Codespaces project. Give Claude access to selected folders with read-only, review or edit permissions. The server exposes 30 tools for files, search, previews, controlled changes and read-only Git inspection. No changes to the target application are required.
+
+## CachyOS desktop upgrade and Remote Access
+
+In your existing Claude Connect clone, use the same Linux account, Node 24.22+ and private configuration as before. Keep the clone outside shared workspaces. Check `git status --short --branch` first. If you have local edits or a divergent branch, preserve and review them before updating. Stop any running dashboard with `npm run dashboard:stop` or Ctrl+C for a foreground process. Stop a standalone MCP process separately.
+
+```bash
+git pull --ff-only origin main
+npm ci --ignore-scripts
+npm run check
+npm run build
+npm run dashboard:background
+npm run dashboard:login
+```
+
+Unlock http://127.0.0.1:8766 in a private browser. Profiles, key hashes and recovery data remain in the existing state directory. Do not copy secrets into the checkout. Keep 8766 private and never tunnel the Overview URL. Claude.ai needs the verified **Remote Access** HTTPS URL.
+
+1. **Workspaces** → select the existing project or add a small test project with only `src` and read-only mode. Check **API keys**. Reuse an existing expiring key from your password manager. For an active permanent key, review **Change expiration**. Create a short-lived read key only if needed. An old secret cannot be recovered from a hash.
+2. **Remote Access** → **Activate local MCP** if stopped → **Auto-configure**. Review DNS and provider findings. See [desktop prerequisites and rollback](GUIDE.md#desktop-providers) for the manual provider steps. Rerun detection after any fixes. Funnel is preferred when available. For Cloudflare enter only the public hostname and the dedicated tunnel UUID.
+3. Paste the saved workspace key into the private wizard and select **Test locally**. This verifies the key, binds an independent random loopback port and initializes MCP against that listener with the exact public Host. No public process starts. Review the displayed hostname, folders, mode, scopes and expiration.
+4. **Start public tunnel** → **Publish now** starts a foreground provider child. The dashboard immediately tests a fresh certificate-verified HTTPS POST to `/mcp` without credentials, cookies or redirects. It requires this listener's anonymous 401 and Bearer challenge. Allow DNS and certificates time to propagate, then **Verify HTTPS** again. A failed check leaves the tunnel running for retry. Stop if the route is unexpected. Verification expires after five minutes.
+5. **Copy HTTPS URL** → [Claude Customize → Connectors](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities) → Add → Custom → Web. Paste the URL ending in `/mcp`. Choose No sign in and add a fixed request header named `Authorization` with value `Bearer YOUR_KEY` (one space, replace the placeholder). If shown a dedicated Bearer field, supply the raw key there instead. If fixed credentials are unavailable, stop and check account policy. Never put the key in a URL, OAuth client secret or chat.
+6. Enable the connector in a new chat and ask “Call workspace_info and report the allowed directories and access mode.” Compare with your dashboard before granting any more access. Only this test verifies the real Claude connection.
+7. **Stop remote access** leaves local MCP running. **Discard setup** closes a prepared listener. Stopping or restarting local MCP also stops remote access. Locking or closing the browser leaves servers running. Use `npm run dashboard:stop` to shut down everything managed here. There is no automatic publishing on restart.
 
 ## Install once per Codespace
 

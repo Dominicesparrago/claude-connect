@@ -24,6 +24,7 @@ const icons = {
   'API keys': 'M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-3zM16 8h.1',
   Recovery: 'M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2',
   Workspaces: 'M2 6q0-2 2-2h5l3 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2z',
+  'Remote Access': 'M12 2a10 10 0 1 0 .01 0M2 12h20M12 2q-9 10 0 20q9-10 0-20',
   moon: 'M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z',
   sun: 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2',
   exit: 'M10 3H4v18h6M9 12h13m-5-5 5 5-5 5',
@@ -147,7 +148,89 @@ ${card('Access policy', 'shield', `<h3>${modeName(p.mode)}</h3><div class="tags"
     history()
   );
 }
+function remotePage() {
+  if (!profile)
+    return (
+      header(page, btn('detect', 'Auto-configure', 'pulse', 'primary')) +
+      card(
+        'Choose a workspace',
+        'Workspaces',
+        '<p>Add a project with a narrow directory list such as src. Start with read-only access.</p>' +
+          btn('add', 'Add workspace', 'plus'),
+      )
+    );
+  const r = state.remote,
+    key = state.tokens.find((k) => k.id === r.keyId);
+  const eligible = keys().filter((k) => k.expiresAt && k.scopes.includes('read'));
+  const ready = r.checked && key?.active && Date.now() - r.checked < 300000;
+  const status = ready ? 'Verified' : r.active ? 'Tunnel running · unverified' : 'Off';
+  return (
+    header(page, btn('detect', 'Auto-configure', 'pulse', 'primary', '', r.active)) +
+    `<div class="tags">${pill('Private dashboard · 8766', true)}${pill('Local MCP · ' + (state.running ? 'Running' : 'Off'), state.running)}${pill('Public HTTPS · ' + status, ready)}</div>
+    <p>Use the workspace selector for an existing project, or add a narrow folder in Workspaces. Auto-configure checks this computer without publishing or changing DNS.</p>` +
+    card(
+      '1 · Review workspace',
+      'Workspaces',
+      `<p>${esc(profile.root)} · ${modeName(profile.mode)}</p><div class="tags">${profile.dirs.map((x) => pill(x)).join('')}</div>
+    <p>${eligible.length} expiring read keys available. Reuse a saved key. Manage expiration in API keys.</p><div class="buttons">
+    ${!eligible.length ? btn('page', 'Manage keys', 'API keys', '', 'API keys') : ''}
+    ${!state.running && eligible.length ? btn('start', 'Activate local MCP', 'play') : ''}</div>`,
+    ) +
+    card(
+      '2 · Public tunnel',
+      'shield',
+      `
+    ${r.error ? '<p class="warn">' + esc(r.error) + '</p>' : ''}
+    ${
+      r.prepared
+        ? `<p>${esc(r.target.provider)} · <code>${esc(r.target.host)}</code></p>
+    <p>Local authentication passed · ${esc(key?.name)} · ${esc(key?.scopes.join(', '))} · Expires ${date(key?.expiresAt)}</p>
+    <div class="buttons">${r.active ? btn('checkPublic', 'Verify HTTPS', 'pulse') : btn('publish', 'Start public tunnel', 'play', 'primary')}
+    ${btn('remoteStop', r.active ? 'Stop remote access' : 'Discard setup', 'stop', 'danger')}</div>`
+        : '<p>Prefer Tailscale Funnel for personal use without a domain. For your own domain, use a dedicated named Cloudflare Tunnel.</p>'
+    }`,
+    ) +
+    card(
+      '3 · Connect Claude.ai',
+      'arrow',
+      `
+    ${ready ? `<div class="endpoint"><code>${esc(r.url)}</code>${btn('copyRemote', 'Copy HTTPS URL', 'copy')}</div><small>TLS and anonymous 401 verified ${date(r.checked)}</small>` : '<p>Verify HTTPS to unlock the URL. Checks send no credentials.</p>'}
+    <p>Customize → Connectors → Add → Custom → Web. Paste the verified URL. Choose No sign in and set the Authorization request header to <code>Bearer YOUR_KEY</code>. Never paste a key into the URL or chat.</p>
+    <p>Enable the connector in a new chat and ask “Call workspace_info and report the allowed directories and access mode.”</p>`,
+    )
+  );
+}
+
+async function wizard() {
+  const d = await api('detect');
+  const ts = d.funnel && d.loggedIn && d.host && d.magicDNS !== false;
+  const integration = d.warning || (d.network && (!d.resolved || !d.stub));
+  const canPrepare =
+    state.running && keys().some((k) => k.expiresAt && k.scopes.includes('read')) && (ts || d.cloudflare);
+  modal(
+    'Auto-configure',
+    `
+    <p>Tailscale · ${!d.tailscale ? 'Install tailscale and start tailscaled' : !d.loggedIn ? 'Check tailscaled and run tailscale login' : !d.funnel ? 'Update Tailscale for Funnel support' : 'Signed in · ' + esc(d.host || 'Check device DNS name')} · MagicDNS ${d.magicDNS === null ? 'unknown' : d.magicDNS ? 'on' : 'off — review tailnet DNS settings'}</p>
+    <p>Cloudflare · ${d.cloudflare ? 'cloudflared installed' : 'Install cloudflared for named tunnels'}</p>
+    <small>NetworkManager ${d.network ? 'active' : 'inactive or unknown'} · systemd-resolved ${d.resolved ? 'active' : 'inactive or unknown'} · stub resolver ${d.stub ? 'linked' : 'not detected'}</small>
+    ${integration ? '<p class="warn">Review DNS integration. Inspect resolvectl status, readlink -f /etc/resolv.conf and NetworkManager --print-config. For resolved-managed DNS, back up current settings, review enabling systemd-resolved, setting NetworkManager dns=systemd-resolved and linking /etc/resolv.conf to /run/systemd/resolve/stub-resolv.conf. See GUIDE.md before changing anything.</p>' : ''}
+    ${
+      canPrepare
+        ? `<label>Provider<select name="provider">
+    ${ts ? '<option value="tailscale">Tailscale Funnel · ' + esc(d.host) + '</option>' : ''}
+    ${d.cloudflare ? '<option value="cloudflare">Named Cloudflare Tunnel</option>' : ''}</select></label>
+    <input type="hidden" name="device" value="${esc(d.host)}">
+    ${d.cloudflare ? '<div id="cloud" ' + (ts ? 'hidden' : '') + '><p>Use an unused dedicated tunnel with a DNS route and local credentials. See GUIDE.md.</p><label>Exact hostname<input name="host" placeholder="mcp.example.com"></label><label>Tunnel UUID<input name="tunnel"></label></div>' : ''}
+    ${field('Existing expiring workspace key', 'key', '', 'password', 'autocomplete="off"')}
+    <small>Checked locally only. Review the route before publishing.</small>`
+        : '<p>Activate local MCP with an expiring key and make a provider available. Then run Auto-configure again.</p>'
+    }`,
+    canPrepare ? 'prepare' : '',
+    'Test locally',
+  );
+}
 function content() {
+  if (page === 'Remote Access') return remotePage();
   if (!profile || page === 'Workspaces')
     return (
       header('Workspaces', btn('add', 'Add workspace', 'plus', 'primary', '', state.running)) +
@@ -182,12 +265,21 @@ function uptime() {
 }
 function render() {
   profile = state.profiles.find((p) => p.id === state.selected);
-  if (!profile) page = 'Workspaces';
+  if (!profile && page !== 'Remote Access') page = 'Workspaces';
   const focus = document.activeElement?.dataset;
   root.innerHTML = `<div class="shell"><aside>${brand}<div class="workspace"><small>Workspace</small><select aria-label="Active workspace" id="switch" ${state.running || !profile ? 'disabled' : ''}>${state.profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === state.selected ? 'selected' : ''}>${esc(p.name)}</option>`).join('') || '<option>None selected</option>'}</select></div>
 <nav>${Object.keys(icons)
-    .slice(0, 4)
-    .map((k) => btn('page', k, k, page === k ? 'current' : '', k, !profile && k !== 'Workspaces'))
+    .slice(0, 5)
+    .map((k) =>
+      btn(
+        'page',
+        k,
+        k,
+        page === k ? 'current' : '',
+        k,
+        !profile && !['Workspaces', 'Remote Access'].includes(k),
+      ),
+    )
     .join('')}</nav>
 <footer>${icon('lock')} Management · 8766</footer></aside><main><div class="top"><div><strong>${esc(profile?.name || 'Claude Connect')}</strong><small>${esc(profile?.root || 'Workspace setup')}</small></div><div class="buttons">${btn('theme', 'Theme', document.documentElement.dataset.theme === 'dark' ? 'sun' : 'moon', 'quiet')}${btn('logout', 'Lock', 'lock', 'quiet')}</div></div>
 <div id="error" role="alert">${esc(state.error)}</div>
@@ -209,7 +301,8 @@ async function refresh(poll = false) {
   if (!poll || JSON.stringify(next) !== JSON.stringify(state)) {
     state = next;
     render();
-  } else if ($('#error')) $('#error').textContent = state.error || '';
+  } else if ($('#error')?.textContent.startsWith('Connection lost.'))
+    $('#error').textContent = state.error || '';
 }
 function modal(title, body, action = '', submit = 'Save', id = '') {
   dialog.innerHTML = `<form id="modal"><div class="row"><h2 id="dialog-title">${esc(title)}</h2>${btn('close', 'Close', 'close', 'quiet')}</div>${body}
@@ -289,7 +382,7 @@ async function mutate(action, data = {}) {
   if (result.token) {
     modal(
       'Save your API key',
-      `<p>This is the only time the full key is available. Save it in a password manager and enter it in Claude’s API key field.</p>
+      `<p>This is the only time the full key is available. Save it in a password manager and use it in the Authorization request header.</p>
 <label>New API key<input id="secret" type="password" readonly autocomplete="off"></label><div class="buttons">${btn('secret', 'Copy key', 'copy', 'primary')}${btn('reveal', 'Show')}${btn('close', 'Done')}</div>`,
     );
     $('#secret').value = result.token;
@@ -298,6 +391,10 @@ async function mutate(action, data = {}) {
     if (action === 'save' || action === 'select') page = 'Overview';
     notify(
       {
+        prepare: 'Local authentication passed',
+        publish: 'Tunnel started. Checking HTTPS…',
+        remoteStop: 'Remote access stopped',
+        checkPublic: 'HTTPS check finished',
         start: 'Server activated',
         stop: 'Server stopped',
         restart: 'Server restarted',
@@ -348,6 +445,22 @@ document.addEventListener('click', (e) => {
       return;
     }
     switch (action) {
+      case 'detect':
+        return wizard();
+      case 'remoteStop':
+      case 'checkPublic':
+        return mutate(action);
+      case 'copyRemote':
+        if (Date.now() - state.remote.checked >= 300000) throw Error('Verify HTTPS again.');
+        await navigator.clipboard.writeText(state.remote.url);
+        return notify('URL copied');
+      case 'publish':
+        return modal(
+          'Publish MCP publicly?',
+          `<p>Start ${esc(state.remote.target.provider)} for ${esc(state.remote.target.host)}. Anyone with the selected key can access ${esc(profile.root)} within the displayed permissions. The tunnel runs until stopped or the dashboard shuts down.</p>`,
+          'publish',
+          'Publish now',
+        );
       case 'close':
         return dialog.close();
       case 'theme':
@@ -425,6 +538,7 @@ document.addEventListener('change', (e) => {
         render();
       }
     });
+  if (e.target.name === 'provider' && $('#cloud')) $('#cloud').hidden = e.target.value !== 'cloudflare';
   if (e.target.id === 'days') {
     const custom = e.target.value === 'custom';
     $('#custom').hidden = !custom;
@@ -443,6 +557,18 @@ document.addEventListener('submit', (e) => {
       return refresh();
     }
     const { submit, id } = e.target.querySelector('[data-submit]').dataset;
+    if (submit === 'prepare') {
+      const { provider, device, host, tunnel, key } = data;
+      return mutate('prepare', {
+        key: key.trim(),
+        target: { provider, host: provider === 'tailscale' ? device : host, tunnel },
+      });
+    }
+    if (submit === 'publish') {
+      await mutate('publish', { confirm: true });
+      if (state.remote.active) await mutate('checkPublic');
+      return;
+    }
     if (submit === 'save')
       return mutate('save', {
         ...data,

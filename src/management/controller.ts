@@ -18,9 +18,10 @@ import { nullLogger } from '../logging/logger.ts';
 import { VERSION } from '../version.ts';
 import { AppError } from '../utilities/errors.ts';
 
-export class ControlError extends Error {
-  override name = 'ControlError';
-}
+import { Remote } from './remote.ts';
+import { ControlError, providers } from './providers.ts';
+import type { ToolEnv } from '../tools/env.ts';
+export { ControlError };
 
 const name = z.string().trim().min(1).max(100);
 const label = z
@@ -77,13 +78,16 @@ export class Controller {
   private readonly dir: string;
   private readonly env: NodeJS.ProcessEnv;
   private config: Settings = { profiles: [], selected: null };
+  private readonly remote: Remote;
+  private runtime?: ToolEnv;
   private running?: RunningServer;
   private startedAt: number | null = null;
   private lastUse?: number;
   private closed = false;
   private revision = randomUUID();
 
-  constructor(stateDir: string, env: NodeJS.ProcessEnv) {
+  constructor(stateDir: string, env: NodeJS.ProcessEnv, provider = providers) {
+    this.remote = new Remote(provider);
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.dir = fs.realpathSync(stateDir);
     const stat = fs.lstatSync(stateDir);
@@ -180,6 +184,7 @@ export class Controller {
       profiles: this.config.profiles.map((x) => profile.parse(x)),
       selected: this.config.selected,
       running: !!this.running,
+      remote: this.remote.state,
       startedAt: this.startedAt,
       lastUse: this.lastUse,
       endpoint: p ? host + '/mcp' : '',
@@ -202,6 +207,8 @@ export class Controller {
   }
 
   private async stop() {
+    await this.remote.close();
+    this.runtime = undefined;
     await this.running?.close();
     this.running = undefined;
     this.startedAt = null;
@@ -236,6 +243,12 @@ export class Controller {
       throw new ControlError('Settings or keys changed in another tab. Refresh before continuing.');
     if (profileId !== undefined && profileId !== this.config.selected)
       throw new ControlError('Active profile changed. Refresh first.');
+    if (action === 'remoteStop') {
+      await this.remote.close();
+      this.revision = randomUUID();
+      return {};
+    }
+    if (action === 'detect') return this.remote.provider.diagnose();
     if (action === 'stop') {
       await this.stop();
       return {};
@@ -270,6 +283,35 @@ export class Controller {
     }
     if (!current) throw new ControlError('Add a workspace first.');
     const { cfg, guard, tokens, backups } = this.resolve(current);
+    if (['prepare', 'publish', 'checkPublic'].includes(action)) {
+      if (!this.runtime || !revision || !profileId)
+        throw new ControlError('Activate local MCP and refresh the workspace first.');
+      if (this.env.CODESPACE_NAME)
+        throw new ControlError('Use Remote Access on your desktop outside Codespaces.');
+      if (action === 'prepare') {
+        const { key, target } = z.object({ key: z.string().max(512), target: z.unknown() }).parse(data);
+        const verified = tokens.verify(key);
+        if (!verified.ok || !verified.token.expiresAt || !verified.token.scopes.includes('read'))
+          throw new ControlError('Enter an active expiring read key for this workspace.');
+        const route = await this.remote.provider.validateRoute(target);
+        await this.remote.prepare(this.runtime, route, verified.token.id, key);
+        this.revision = randomUUID();
+      } else {
+        if (
+          !tokens.listForWorkspace().some((t) => t.id === this.remote.state.keyId && t.active && t.expiresAt)
+        ) {
+          await this.remote.close();
+          throw new ControlError('Key unavailable. Prepare again with a valid expiring key.');
+        }
+        if (action === 'publish') {
+          if (!z.object({ confirm: z.literal(true) }).safeParse(data).success)
+            throw new ControlError('Explicit confirmation required.');
+          await this.remote.activate(this.dir);
+          this.revision = randomUUID();
+        } else await this.remote.check();
+      }
+      return {};
+    }
     if (action === 'doctor') {
       const available = !!this.running || (await probe(cfg.port));
       const free = fs.statfsSync(this.dir);
@@ -313,6 +355,7 @@ export class Controller {
         },
       };
       this.running = await startHttpServer(runtime);
+      this.runtime = runtime;
       this.startedAt = Date.now();
       return {};
     }
@@ -335,11 +378,14 @@ export class Controller {
           ? tokens.generate({ ...opts, name: z.object({ name }).parse(data).name })
           : tokens.rotate({ ...opts, id: z.object({ id }).parse(data).id });
       this.revision = randomUUID();
+      if (action === 'rotate' && z.object({ id }).parse(data).id === this.remote.state.keyId)
+        await this.remote.close();
       return { token: result.token };
     }
     if (action === 'expire') {
       const req = z.object({ id, expiresAt }).parse(data);
       tokens.setExpiration(req.id, req.expiresAt);
+      if (req.id === this.remote.state.keyId) await this.remote.close();
       this.revision = randomUUID();
       return {};
     }
@@ -348,6 +394,7 @@ export class Controller {
       if (!tokens.listForWorkspace().some((t) => t.id === req.id))
         throw new ControlError('Unknown credential.');
       tokens.revoke({ id: req.id });
+      if (req.id === this.remote.state.keyId) await this.remote.close();
       this.revision = randomUUID();
       return {};
     }

@@ -229,7 +229,8 @@ async function pipeWebResponse(
   }
 }
 
-export async function startHttpServer(env: ToolEnv, options?: { port?: number; host?: string }): Promise<RunningServer> {
+export async function startHttpServer(env: ToolEnv, options?: { port?: number; host?: string; remote?: { hostname: string; keyId: string; proof: string } }): Promise<RunningServer> {
+  const remote = options?.remote;
   const tokenStore = new TokenStore(env.config);
   const limiter = new RequestRateLimiter({
     rateLimitPerMin: env.config.rateLimitPerMin,
@@ -293,7 +294,7 @@ export async function startHttpServer(env: ToolEnv, options?: { port?: number; h
   server.headersTimeout = 15_000;
   server.requestTimeout = env.config.requestTimeoutMs + 15_000;
   server.keepAliveTimeout = 30_000;
-  server.maxHeadersCount = 100;
+  server.maxHeadersCount = remote ? 0 : 100;
 
   async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
@@ -310,12 +311,14 @@ export async function startHttpServer(env: ToolEnv, options?: { port?: number; h
     }
 
     const parsedHost = parseHostHeader(req.headers.host);
-    if (!parsedHost || !hostAllowed(parsedHost, env.config)) {
+    if (remote
+      ? ![remote.hostname, remote.hostname + ':443'].includes(req.headers.host?.toLowerCase() ?? '')
+      : !parsedHost || !hostAllowed(parsedHost, env.config)) {
       sendJson(res, 403, { error: 'forbidden_host' }, { ...base, Connection: 'close' });
       return;
     }
 
-    if (pathname === '/health') {
+    if (!remote && pathname === '/health') {
       if (req.method !== 'GET') {
         sendJson(res, 405, { error: 'method_not_allowed' }, { ...base, Allow: 'GET' });
         return;
@@ -367,14 +370,15 @@ export async function startHttpServer(env: ToolEnv, options?: { port?: number; h
 
     const token = extractBearer(req);
     if (!token) {
-      limiter.recordAuthFailure(ip);
+      if (remote) res.setHeader('X-Claude-Connect-Instance', remote.proof);
+      else limiter.recordAuthFailure(ip);
       sendJson(res, 401, { error: 'unauthorized' }, { ...base, 'WWW-Authenticate': 'Bearer realm="claude-connect"' });
       return;
     }
     const verification = tokenStore.verify(token);
-    if (!verification.ok) {
+    if (!verification.ok || (remote && (verification.token.id !== remote.keyId || !verification.token.expiresAt))) {
       limiter.recordAuthFailure(ip);
-      env.logger.warn('auth_failed', { reason: verification.reason, ip });
+      env.logger.warn('auth_failed', { reason: verification.ok ? "unselected" : verification.reason, ip });
       sendJson(res, 401, { error: 'unauthorized' }, {
         ...base,
         'WWW-Authenticate': 'Bearer realm="claude-connect", error="invalid_token"'
@@ -437,7 +441,8 @@ export async function startHttpServer(env: ToolEnv, options?: { port?: number; h
       }
 
       // A slow upload may outlive an expiration or revocation.
-      if (!tokenStore.verify(token).ok) {
+      const current = tokenStore.verify(token);
+      if (!current.ok || (remote && (current.token.id !== remote.keyId || !current.token.expiresAt))) {
         sendJson(res, 401, { error: 'unauthorized' }, { ...base, 'WWW-Authenticate': 'Bearer realm="claude-connect"' });
         return;
       }
@@ -500,7 +505,7 @@ export async function startHttpServer(env: ToolEnv, options?: { port?: number; h
   }
 
   const listenPort = options?.port ?? env.config.port;
-  const listenHost = options?.host ?? env.config.host;
+  const listenHost = remote ? '127.0.0.1' : options?.host ?? env.config.host;
 
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error) => reject(error);
@@ -523,6 +528,7 @@ export async function startHttpServer(env: ToolEnv, options?: { port?: number; h
     closing = true;
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
+      if (remote) server.closeAllConnections();
     });
     if (active > 0) {
       await Promise.race([

@@ -26,3 +26,39 @@ Discovery returns the same catalog in all modes. Authorization runs on invocatio
 Prefer read_lines with 1-based start_line and end_line. Use read_file with if_none_match to skip unchanged content. Search with query, extensions, context_lines, offset and max_results. Use literal queries by default. Regex supports simple words separated by whitespace patterns, one alternative group and optional trailing word class. Search skips lines over 4,000 characters. Complex globs are restricted. Large directories are capped at 10,000 entries. Symbol tools are heuristic. Project mapping is structural. Dependency summaries need explicit access to restricted manifests. No semantic type analysis, embeddings or external inference.
 
 For edits use preview_diff with path, old_text and new_text. Verify sha256_before, sha256_after, warnings and truncation. Use replace_text with expected_sha256. Reread and reconcile on mismatch. Use apply_patch for unified hunks and expected_hashes for multiple paths. No deletes or renames. Batch up to 20 distinct targets. Validate_changes checks on-disk files, not compilation or a proposed virtual workspace. Preserve operation IDs.
+
+## Desktop providers
+
+Follow the [in-place desktop upgrade](README.md#cachyos-desktop-upgrade-and-remote-access). Use one dedicated route for a trusted single user. This workflow runs on the desktop. It is disabled in Codespaces. The wizard does not install packages, authorize devices, edit provider accounts, change system DNS, elevate privileges or regenerate credentials.
+
+### Tailscale Funnel
+
+For an eligible personal tailnet, no purchased domain is required. Install an up-to-date Tailscale client through your distro and review enabling the tailscaled service. Check `systemctl is-active tailscaled`, `tailscale status` and `tailscale funnel --help`. Only run `tailscale login` if your device needs sign-in. In the Tailscale admin console review MagicDNS, HTTPS certificates and the Funnel node attribute for this device. Certificate issuance may publicly disclose its DNS name. Confirm your normal account is already allowed to manage Funnel. Never run the dashboard as root. If authorization is missing, review with the tailnet owner or use a different provider.
+
+Use `tailscale serve status` and `tailscale funnel status` to check for existing routes. Setup refuses an occupied or unreadable Serve configuration. Do not reset other applications' routes. The wizard derives the precise device name from status JSON and uses [foreground Funnel on HTTPS 443](https://tailscale.com/docs/reference/tailscale-cli/funnel). The public check resolves the published ts.net name through 1.1.1.1 or 8.8.8.8 because local MagicDNS may return the private device IP. This one lookup does not change system DNS. If public DNS queries are blocked, verification fails closed.
+
+### NetworkManager and systemd-resolved warning
+
+Inspect from the local desktop before making changes. A missing stub can be intentional with another DNS manager. The wizard reports service state, resolver link, MagicDNS state where available and Tailscale DNS health warnings. These signals cannot establish the complete effective DNS configuration.
+
+```bash
+systemctl is-active NetworkManager systemd-resolved tailscaled
+readlink -f /etc/resolv.conf
+resolvectl status
+NetworkManager --print-config
+tailscale status
+```
+
+If NetworkManager should use resolved, review [Tailscale's Linux DNS guidance](https://tailscale.com/docs/reference/linux-dns). Record service states and back up the original resolver file or symlink and NetworkManager configuration first. Check for conflicting DNS plugins and VPN requirements. With local console access and administrator review, enable systemd-resolved, confirm its stub file exists, and point /etc/resolv.conf to /run/systemd/resolve/stub-resolv.conf. NetworkManager normally detects this link. Review any explicit [main] dns override and use dns=systemd-resolved only if appropriate. Restart resolved, NetworkManager and tailscaled during a maintenance window. Connectivity may drop. Verify ordinary DNS and tailnet names with resolvectl query, then rerun Auto-configure. If resolution regresses, restore the original files, links and service states and restart the affected services. MagicDNS is a separate tailnet setting.
+
+### Named Cloudflare Tunnel
+
+Use a domain you manage in Cloudflare and a dedicated, locally managed tunnel with no other connectors. Install cloudflared. Reuse an existing unused tunnel and DNS route when available. Otherwise, in a private terminal, authorize your zone with `cloudflared tunnel login` if needed, run `cloudflared tunnel create claude-connect`, record its UUID, then review and create the DNS mapping with `cloudflared tunnel route dns UUID mcp.example.com` using your own UUID and hostname. Never overwrite an existing record. Keep ~/.cloudflared/UUID.json private, owned by your account with mode 0600. Do not paste tunnel tokens into the wizard. Cloudflare terminates TLS and can see headers and traffic.
+
+Enter the same hostname and UUID in Auto-configure. The dashboard supplies a temporary private [configuration for cloudflared tunnel run](https://developers.cloudflare.com/tunnel/reference/run-parameters/) with only that hostname and exact /mcp route to the dedicated loopback listener plus a 404 fallback. Existing provider configs stay untouched. Preserve the Host and Authorization headers. Browser login challenges, redirects, rewrites and edge filtering can prevent verification or MCP calls.
+
+### Rollback and troubleshooting
+
+The private management service stays on loopback 8766. Only the selected expiring workspace key is accepted remotely. Revocation and expiry are checked on requests, including after uploads. A failed public check never authorizes copying an endpoint. Check DNS propagation, TLS, provider permissions, exact host and edge routing. A 429 can mean failed key attempts share the tunnel's loopback rate limit. Wait for the configured window. If the provider exits, inspect its status before retrying.
+
+After stopping, confirm the provider no longer serves the route, especially after abrupt shutdown. Inspect foreground processes and provider status for a leftover dedicated process. Stop only that process. Remove the Claude connector and revoke the dedicated key if retiring access. For Cloudflare, separately remove only the DNS record and tunnel created for this deployment if no longer needed. For Funnel, review the dedicated node's policy. Stop does not delete account settings, credentials or workspace data.
